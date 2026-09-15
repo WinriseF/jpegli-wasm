@@ -58,6 +58,6 @@ target_link_options(jpegli_wasm PRIVATE
   "-sMAXIMUM_MEMORY=2147483648"
   "-sMALLOC=emmalloc"
   "-sASSERTIONS=0"
-  "-sEXPORTED_FUNCTIONS=['_malloc','_free','_jpegli_wasm_encode','_jpegli_wasm_output_data','_jpegli_wasm_output_size','_jpegli_wasm_error','_jpegli_wasm_release_output']"
+  "-sEXPORTED_FUNCTIONS=['_malloc','_free','_jpegli_wasm_encode','_jpegli_wasm_output_data','_jpegli_wasm_output_size','_jpegli_wasm_error','_jpegli_wasm_release_output','_jpegli_wasm_memory_used']"
   "-sEXPORTED_RUNTIME_METHODS=['HEAPU8']"
 )

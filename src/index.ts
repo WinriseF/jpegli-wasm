@@ -32,13 +32,16 @@ const SAMPLING_VALUES: Record<ChromaSubsampling, number> = {
 let modulePromise: ReturnType<typeof createJpegliModule> | undefined;
 
 function getModule() {
-  modulePromise ??= createJpegliModule();
+  modulePromise ??= createJpegliModule().catch((error: unknown) => {
+    modulePromise = undefined;
+    throw error;
+  });
   return modulePromise;
 }
 
 function readCString(heap: Uint8Array, pointer: number): string {
   let end = pointer;
-  while (heap[end] !== 0) end += 1;
+  while (end < heap.length && heap[end] !== 0) end += 1;
   return new TextDecoder().decode(heap.subarray(pointer, end));
 }
 
@@ -57,6 +60,9 @@ function validateImageData(imageData: ImageDataLike): number {
     throw new TypeError("imageData.data must be a Uint8Array or Uint8ClampedArray");
   }
   const expectedLength = width * height * 4;
+  if (width > 65500 || height > 65500) {
+    throw new RangeError("JPEG dimensions must not exceed 65500 pixels per side");
+  }
   if (!Number.isSafeInteger(expectedLength) || expectedLength > 0x7fffffff || data.byteLength !== expectedLength) {
     throw new RangeError("imageData.data must contain exactly width * height * 4 RGBA bytes");
   }
@@ -70,8 +76,17 @@ function validateImageData(imageData: ImageDataLike): number {
 export async function encode(
   imageData: ImageDataLike,
   options: EncodeOptions = {},
-): Promise<Uint8Array> {
+): Promise<Uint8Array<ArrayBuffer>> {
   const inputLength = validateImageData(imageData);
+  const { width, height, data } = imageData;
+  if (options === null || typeof options !== "object") {
+    throw new TypeError("options must be an object");
+  }
+  for (const name of ["progressive", "adaptiveQuantization", "optimizeCoding"] as const) {
+    if (options[name] !== undefined && typeof options[name] !== "boolean") {
+      throw new TypeError(`options.${name} must be a boolean`);
+    }
+  }
   const distance = options.distance ?? 1;
   if (!Number.isFinite(distance) || distance < 0 || distance > 25) {
     throw new RangeError("options.distance must be a finite number between 0 and 25");
@@ -85,15 +100,18 @@ export async function encode(
   }
 
   const module = await getModule();
+  if (data.byteLength !== inputLength) {
+    throw new RangeError("Input buffer was detached or resized during initialization");
+  }
   const inputPointer = module._malloc(inputLength);
   if (inputPointer === 0) throw new Error("Unable to allocate WASM input memory");
 
   try {
-    module.HEAPU8.set(imageData.data, inputPointer);
+    module.HEAPU8.set(data, inputPointer);
     const status = module._jpegli_wasm_encode(
       inputPointer,
-      imageData.width,
-      imageData.height,
+      width,
+      height,
       distance,
       SAMPLING_VALUES[chromaSubsampling],
       (options.progressive ?? true) ? 1 : 0,

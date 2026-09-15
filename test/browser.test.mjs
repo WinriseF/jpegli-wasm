@@ -192,22 +192,104 @@ test("repeated encoding stabilizes without obvious memory growth", async (t) => 
     };
     for (let index = 0; index < 10; index += 1) run();
     const before = module.HEAPU8.byteLength;
+    const allocatedBefore = module._jpegli_wasm_memory_used();
     let expectedLength = 0;
-    for (let index = 0; index < 100; index += 1) {
+    for (let index = 0; index < 1000; index += 1) {
       const length = run();
       expectedLength ||= length;
       if (length !== expectedLength) throw new Error("non-deterministic output size");
     }
     const after = module.HEAPU8.byteLength;
+    const allocatedAfter = module._jpegli_wasm_memory_used();
+    for (let index = 0; index < 100; index += 1) {
+      // Invalid sampling fails after compressor creation: exercise cleanup.
+      if (module._jpegli_wasm_encode(pointer, width, height, 1, 99, 1, 1, 1) !== 1) throw new Error("Expected native validation error");
+    }
+    const allocatedAfterErrors = module._jpegli_wasm_memory_used();
     module._free(pointer);
-    return { before, after, expectedLength };
+    return { before, after, expectedLength, allocatedBefore, allocatedAfter, allocatedAfterErrors };
   });
   await page.close();
 
   assert.ok(result.expectedLength > 100);
   assert.equal(result.after, result.before,
     `WASM heap grew from ${result.before} to ${result.after} bytes after warmup`);
-  t.diagnostic(`100 encodes: WASM heap ${result.before} -> ${result.after} bytes`);
+  assert.equal(result.allocatedAfter, result.allocatedBefore);
+  assert.equal(result.allocatedAfterErrors, result.allocatedBefore);
+  t.diagnostic(`1000 encodes + 100 errors: live allocations ${result.allocatedBefore} -> ${result.allocatedAfterErrors}; heap ${result.before} -> ${result.after}`);
+});
+
+test("public API validates input, preserves outputs, and recovers after errors", async () => {
+  const page = await newPage();
+  const result = await page.evaluate(async () => {
+    const { encode } = await import("/dist/index.js");
+    const image = { width: 97, height: 65, data: new Uint8Array(97 * 65 * 4) };
+    let state = 123;
+    for (let i = 0; i < image.data.length; i++) {
+      state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
+      image.data[i] = state >>> 24;
+    }
+    const bad = [
+      () => encode(null), () => encode({ ...image, width: 0 }),
+      () => encode({ ...image, width: 65501 }),
+      () => encode({ ...image, data: new Uint8Array(3) }),
+      () => encode({ ...image, colorSpace: "display-p3" }),
+      () => encode(image, null), () => encode(image, { distance: NaN }),
+      () => encode(image, { distance: 26 }), () => encode(image, { distance: -1 }),
+      () => encode(image, { progressive: "false" }),
+      () => encode(image, { adaptiveQuantization: 0 }),
+      () => encode(image, { optimizeCoding: null }),
+      () => encode(image, { chromaSubsampling: "411" }),
+    ];
+    for (const call of bad) {
+      let rejected = false;
+      try { await call(); } catch { rejected = true; }
+      if (!rejected) throw new Error("Invalid input accepted");
+    }
+    const original = await encode(image);
+    const copy = original.slice();
+    await Promise.all(Array.from({ length: 100 }, () => encode(image)));
+    if (original.some((x, i) => x !== copy[i])) throw new Error("Output was overwritten");
+    const differs = (a, b) => a.length !== b.length || a.some((x, i) => x !== b[i]);
+    const aqOn = await encode(image, { adaptiveQuantization: true });
+    const aqOff = await encode(image, { adaptiveQuantization: false });
+    const optOn = await encode(image, { progressive: false, optimizeCoding: true });
+    const optOff = await encode(image, { progressive: false, optimizeCoding: false });
+    for (const distance of [0, 25]) {
+      const bytes = await encode(image, { distance });
+      const bitmap = await createImageBitmap(new Blob([bytes]));
+      bitmap.close();
+    }
+    const large = await encode({ width: 2048, height: 1536, data: new Uint8Array(2048 * 1536 * 4).fill(127) });
+    const bitmap = await createImageBitmap(new Blob([large]));
+    const largeSize = [bitmap.width, bitmap.height];
+    bitmap.close();
+    await encode(image);
+    return { aq: differs(aqOn, aqOff), optimize: differs(optOn, optOff), largeSize };
+  });
+  assert.equal(result.aq, true);
+  assert.equal(result.optimize, true);
+  assert.deepEqual(result.largeSize, [2048, 1536]);
+  await page.close();
+});
+
+test("failed WASM download can be retried", async () => {
+  const page = await newPage();
+  await page.route("**/jpegli.wasm", route => route.abort());
+  const failed = await page.evaluate(async () => {
+    const { encode } = await import("/dist/index.js");
+    try { await encode({ width: 1, height: 1, data: new Uint8Array(4) }); return false; }
+    catch { return true; }
+  });
+  assert.equal(failed, true);
+  await page.unroute("**/jpegli.wasm");
+  const signature = await page.evaluate(async () => {
+    const { encode } = await import("/dist/index.js");
+    const output = await encode({ width: 1, height: 1, data: new Uint8Array(4) });
+    return [...output.slice(0, 2)];
+  });
+  assert.deepEqual(signature, [255, 216]);
+  await page.close();
 });
 
 test("encodes inside a real dedicated worker", async () => {

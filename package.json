@@ -10,7 +10,8 @@
       "import": "./dist/index.js",
       "default": "./dist/index.js"
     },
-    "./package.json": "./package.json"
+    "./package.json": "./package.json",
+    "./jpegli.wasm": "./dist/jpegli.wasm"
   },
   "types": "./dist/index.d.ts",
   "files": [
@@ -18,13 +19,16 @@
     "licenses",
     "LICENSE",
     "THIRD_PARTY_NOTICES.md",
+    "CHANGELOG.md",
     "README.md"
   ],
   "scripts": {
     "build:wasm": "node scripts/build-wasm.mjs",
-    "build:ts": "tsc -p tsconfig.json",
+    "build:ts": "node scripts/build-ts.mjs",
     "build": "npm run build:wasm && npm run build:ts",
     "test": "node --test --test-timeout=120000 test/*.test.mjs",
+    "test:package": "node scripts/test-package.mjs",
+    "test:repro": "node scripts/test-repro.mjs",
     "prepack": "npm run build && npm test"
   },
   "keywords": [
@@ -40,21 +44,26 @@
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/winrisef/jpegli-wasm.git"
+    "url": "git+https://github.com/WinriseF/jpegli-wasm.git"
   },
   "bugs": {
-    "url": "https://github.com/winrisef/jpegli-wasm/issues"
+    "url": "https://github.com/WinriseF/jpegli-wasm/issues"
   },
-  "homepage": "https://github.com/winrisef/jpegli-wasm#readme",
+  "homepage": "https://github.com/WinriseF/jpegli-wasm#readme",
   "publishConfig": {
-    "access": "public",
-    "provenance": true
+    "access": "public"
   },
   "engines": {
-    "node": ">=18"
+    "node": ">=22.12"
   },
   "devDependencies": {
+    "@types/node": "24.13.4",
+    "@types/react": "19.3.0",
+    "next": "16.3.5",
     "playwright-core": "1.55.0",
-    "typescript": "5.9.2"
+    "react": "19.3.0",
+    "react-dom": "19.3.0",
+    "typescript": "5.9.2",
+    "vite": "8.3.0"
   }
 }

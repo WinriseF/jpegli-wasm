@@ -1,5 +1,5 @@
 # syntax=docker/dockerfile:1.7@sha256:a57df69d0ea827fb7266491f2813635de6f17269be881f696fbfdf2d83dda33e
-FROM emscripten/emsdk:4.0.10@sha256:90b757eb11fa9a0e3ce4d2d9f76d932a56018e4accc37b5a28b2783751e60eb7 AS build
+FROM --platform=linux/amd64 emscripten/emsdk:4.0.10@sha256:90b757eb11fa9a0e3ce4d2d9f76d932a56018e4accc37b5a28b2783751e60eb7 AS build
 
 ENV JPEGLI_COMMIT=031a0077f5799a6041004267fc12b956c1f52a20
 ENV SOURCE_DATE_EPOCH=1780319514
@@ -23,4 +23,5 @@ COPY --from=build /opt/jpegli/LICENSE /licenses/JPEGLI-LICENSE
 COPY --from=build /opt/jpegli/PATENTS /licenses/JPEGLI-PATENTS
 COPY --from=build /opt/jpegli/third_party/highway/LICENSE /licenses/HIGHWAY-LICENSE
 COPY --from=build /opt/jpegli/third_party/libjpeg-turbo/LICENSE.md /licenses/LIBJPEG-TURBO-LICENSE.md
+COPY --from=build /opt/jpegli/third_party/libjpeg-turbo/README.ijg /licenses/README.ijg
 COPY --from=build /emsdk/upstream/emscripten/LICENSE /licenses/EMSCRIPTEN-LICENSE

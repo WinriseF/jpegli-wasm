@@ -1,5 +1,5 @@
 interface JpegliEmscriptenModule {
-  HEAPU8: Uint8Array;
+  HEAPU8: Uint8Array<ArrayBuffer>;
   _malloc(size: number): number;
   _free(pointer: number): void;
   _jpegli_wasm_encode(

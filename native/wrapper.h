@@ -21,10 +21,10 @@ const uint8_t* jpegli_wasm_output_data(void);
 size_t jpegli_wasm_output_size(void);
 const char* jpegli_wasm_error(void);
 void jpegli_wasm_release_output(void);
+size_t jpegli_wasm_memory_used(void);
 
 #ifdef __cplusplus
 }  // extern "C"
 #endif
 
 #endif  // WINRISEF_JPEGLI_WASM_WRAPPER_H_
-

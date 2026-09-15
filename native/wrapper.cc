@@ -8,6 +8,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <malloc.h>
 
 #include "lib/jpegli/encode.h"
 #include "wrapper.h"
@@ -86,24 +87,31 @@ int jpegli_wasm_encode(const uint8_t* rgba, uint32_t width, uint32_t height,
     SetError("distance must be a finite number between 0 and 25");
     return 1;
   }
-  if (width > std::numeric_limits<JDIMENSION>::max() ||
-      height > std::numeric_limits<JDIMENSION>::max() ||
+  if (width > 65500 || height > 65500 ||
       static_cast<size_t>(width) >
-          std::numeric_limits<size_t>::max() / 4u) {
+          std::numeric_limits<size_t>::max() / 4u / height) {
     SetError("Image dimensions are too large");
     return 1;
   }
 
-  jpeg_compress_struct cinfo = {};
+  // Keep mutable compressor state off the stack: longjmp makes modified
+  // non-volatile automatic objects indeterminate after setjmp.
+  auto* compressor = static_cast<jpeg_compress_struct*>(
+      std::calloc(1, sizeof(jpeg_compress_struct)));
+  if (compressor == nullptr) {
+    SetError("Unable to allocate compressor");
+    return 2;
+  }
+  jpeg_compress_struct& cinfo = *compressor;
   ErrorManager error = {};
-  volatile int compressor_created = 0;
   cinfo.err = jpegli_std_error(&error.base);
   error.base.error_exit = OnJpegliError;
 
   if (setjmp(error.jump_buffer) != 0) {
-    if (compressor_created != 0) {
+    if (cinfo.mem != nullptr) {
       jpegli_destroy_compress(&cinfo);
     }
+    std::free(compressor);
     ReleaseOutput();
     if (error_message[0] == '\0') {
       SetError("JPEGli encoding failed");
@@ -112,7 +120,6 @@ int jpegli_wasm_encode(const uint8_t* rgba, uint32_t width, uint32_t height,
   }
 
   jpegli_create_compress(&cinfo);
-  compressor_created = 1;
   jpegli_mem_dest(&cinfo, &output_data, &output_size);
 
   cinfo.image_width = width;
@@ -126,6 +133,7 @@ int jpegli_wasm_encode(const uint8_t* rgba, uint32_t width, uint32_t height,
   if (!SetSamplingFactors(&cinfo, chroma_subsampling)) {
     SetError("Unsupported chroma subsampling value");
     jpegli_destroy_compress(&cinfo);
+    std::free(compressor);
     ReleaseOutput();
     return 1;
   }
@@ -145,6 +153,7 @@ int jpegli_wasm_encode(const uint8_t* rgba, uint32_t width, uint32_t height,
   }
   jpegli_finish_compress(&cinfo);
   jpegli_destroy_compress(&cinfo);
+  std::free(compressor);
   return 0;
 }
 
@@ -155,5 +164,8 @@ size_t jpegli_wasm_output_size() { return static_cast<size_t>(output_size); }
 const char* jpegli_wasm_error() { return error_message; }
 
 void jpegli_wasm_release_output() { ReleaseOutput(); }
+
+// Internal diagnostic; not part of the public TypeScript API.
+size_t jpegli_wasm_memory_used() { return mallinfo().uordblks; }
 
 }  // extern "C"
