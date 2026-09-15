@@ -1,0 +1,6 @@
+.firecrawl/
+.cache/
+node_modules/
+dist/
+coverage/
+*.tgz

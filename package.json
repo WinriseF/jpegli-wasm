@@ -1,0 +1,60 @@
+{
+  "name": "@winrisef/jpegli-wasm",
+  "version": "0.1.0",
+  "description": "Browser and Web Worker JPEG encoder powered by Google JPEGli WebAssembly",
+  "type": "module",
+  "sideEffects": false,
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js",
+      "default": "./dist/index.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "types": "./dist/index.d.ts",
+  "files": [
+    "dist",
+    "licenses",
+    "LICENSE",
+    "THIRD_PARTY_NOTICES.md",
+    "README.md"
+  ],
+  "scripts": {
+    "build:wasm": "node scripts/build-wasm.mjs",
+    "build:ts": "tsc -p tsconfig.json",
+    "build": "npm run build:wasm && npm run build:ts",
+    "test": "node --test --test-timeout=120000 test/*.test.mjs",
+    "prepack": "npm run build && npm test"
+  },
+  "keywords": [
+    "jpegli",
+    "jpeg",
+    "wasm",
+    "webassembly",
+    "image",
+    "encoder",
+    "browser"
+  ],
+  "author": "winrisef",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/winrisef/jpegli-wasm.git"
+  },
+  "bugs": {
+    "url": "https://github.com/winrisef/jpegli-wasm/issues"
+  },
+  "homepage": "https://github.com/winrisef/jpegli-wasm#readme",
+  "publishConfig": {
+    "access": "public",
+    "provenance": true
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "devDependencies": {
+    "playwright-core": "1.55.0",
+    "typescript": "5.9.2"
+  }
+}

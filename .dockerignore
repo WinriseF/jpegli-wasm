@@ -1,0 +1,10 @@
+.cache
+.firecrawl
+.git
+dist
+licenses
+node_modules
+coverage
+test-results
+*.tgz
+
