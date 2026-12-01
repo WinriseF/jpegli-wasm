@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.1
+
+- Update JPEGli to `c7d342c2`, which zero-initializes encoder Huffman tables
+  before populating them ([upstream #260](https://github.com/google/jpegli/pull/260)).
+
 ## 0.1.0
 
 - Initial unofficial JPEGli browser/Worker encoder with prebuilt SIMD WASM.
