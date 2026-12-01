@@ -150,26 +150,18 @@ if it is not at a standard location). npm consumers do not need these tools.
 
 ## Publishing
 
-The package verification workflow runs on pushes and pull requests. The separate
-publish workflow is manual; it never publishes merely because code was pushed.
-For GitHub Actions publishing, configure the `npm` environment and either an
-npm trusted publisher for `publish.yml` or an `NPM_TOKEN` secret authorized for
-this scope. The workflow requests provenance and publishes a tested tarball.
+GitHub Actions verifies the package on pushes to `main` and on pull requests.
+Maintainers publish each new version manually from a local checkout.
 
-Local first publication is also supported after authenticating as an npm account
-authorized for `@winrisef`:
+Run the development checks above for the version you intend to publish.
+After they pass, pack the verified build and publish that tarball using
+an npm account with publish access to `@winrisef/jpegli-wasm`.
 
 ```sh
-npm run build
-npm test
-npm run test:package
-npm pack --dry-run
-npm publish --access public
+npm whoami
+tarball=$(npm pack --ignore-scripts --silent)
+npm publish "./$tarball" --access public
 ```
-
-Provenance is requested by the CI workflow, not forced on local publication.
-Never publish until the checks above pass. Updating upstream or Emscripten must
-also pass `npm run test:repro`.
 
 ## Licensing
 
