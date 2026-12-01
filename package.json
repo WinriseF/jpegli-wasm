@@ -1,6 +1,6 @@
 {
   "name": "@winrisef/jpegli-wasm",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Browser and Web Worker JPEG encoder powered by Google JPEGli WebAssembly",
   "type": "module",
   "sideEffects": false,

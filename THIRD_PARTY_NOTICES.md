@@ -2,7 +2,7 @@
 
 The distributed WebAssembly binary contains code from these projects:
 
-- **JPEGli**, pinned to commit `031a0077f5799a6041004267fc12b956c1f52a20`,
+- **JPEGli**, pinned to commit `c7d342c25d3587ac0110c915989ad94f414b6c8d`,
   copyright the JPEG XL Project Authors, under its BSD 3-Clause license and
   additional patent grant. See `licenses/JPEGLI-LICENSE` and
   `licenses/JPEGLI-PATENTS`.

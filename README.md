@@ -113,7 +113,7 @@ Failed WASM downloads can be retried by calling `encode` again.
 
 ## Reproducible WASM build
 
-- JPEGli commit: `031a0077f5799a6041004267fc12b956c1f52a20`
+- JPEGli commit: `c7d342c25d3587ac0110c915989ad94f414b6c8d`
 - Emscripten: `4.0.10`
 
 ```sh
