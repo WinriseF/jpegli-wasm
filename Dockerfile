@@ -11,6 +11,7 @@ RUN git clone --filter=blob:none --no-checkout https://github.com/google/jpegli.
        third_party/highway third_party/libjpeg-turbo third_party/skcms
 
 COPY native /src/native
+RUN git -C /opt/jpegli apply /src/native/jpegli.patch
 
 RUN emcmake cmake -S /src/native -B /build \
       -DCMAKE_BUILD_TYPE=Release \

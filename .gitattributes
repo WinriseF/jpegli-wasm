@@ -1,2 +1,4 @@
 * text=auto eol=lf
 *.wasm binary
+# Preserve whitespace in unified diff context lines.
+*.patch whitespace=-blank-at-eol

@@ -1,0 +1,1933 @@
+diff --git a/lib/jpegli/adaptive_quantization.cc b/lib/jpegli/adaptive_quantization.cc
+index 280bf7a..91c727b 100644
+--- a/lib/jpegli/adaptive_quantization.cc
++++ b/lib/jpegli/adaptive_quantization.cc
+@@ -220,7 +220,12 @@ V RatioOfDerivativesOfCubicRootToSimpleGamma(const D d, V v) {
+   static const float kDenMul =
+       kInvLog2e * kSGmul * kInputScaling * kInputScaling;
+ 
++#if HWY_TARGET != HWY_WASM || !defined(JPEGLI_WASM_RGBA_ONLY)
++  // In the browser adapter the only callers supply Y plus a positive
++  // offset. The BT.601 Y weights, RGBA8 samples and edge padding are
++  // nonnegative. This clamp is redundant for those inputs.
+   v = ZeroIfNegative(v);
++#endif
+   const auto num_mul = Set(d, kNumMul);
+   const auto num_offset = Set(d, kNumOffset);
+   const auto den_offset = Set(d, kVOffset);
+@@ -324,6 +329,54 @@ V HfModulation(const D d, const size_t x, const size_t y,
+   return MulAdd(sum, sumcoeff, out_val);
+ }
+ 
++#if HWY_TARGET == HWY_WASM
++// Reduce four independent four-lane sums into one vector. Pre-erosion uses
++// left-to-right addition, while Highway's SumOfLanes first folds lanes 0+3
++// and 1+2. Keeping these two evaluation orders distinct is important here.
++template <bool kLeftToRight, class D, class V>
++HWY_INLINE V SumFourBlocks(D d, V a, V b, V c, V e) {
++  const auto ac0 = InterleaveLower(d, a, c);
++  const auto ac1 = InterleaveUpper(d, a, c);
++  const auto be0 = InterleaveLower(d, b, e);
++  const auto be1 = InterleaveUpper(d, b, e);
++  const auto v0 = InterleaveLower(d, ac0, be0);
++  const auto v1 = InterleaveUpper(d, ac0, be0);
++  const auto v2 = InterleaveLower(d, ac1, be1);
++  const auto v3 = InterleaveUpper(d, ac1, be1);
++  if (kLeftToRight) return Add(Add(Add(v0, v1), v2), v3);
++  return Add(Add(v0, v3), Add(v1, v2));
++}
++
++// Calculate both modulations in one traversal, reusing the same pixels.
++template <class D, class V>
++HWY_INLINE void BlockModulationSums(D d, const float* row, size_t stride,
++                                    V& hf, V& gamma) {
++  const Rebind<uint32_t, D> du;
++  HWY_ALIGN constexpr uint32_t kMaskRight[4] = {~0u, ~0u, ~0u, 0};
++  const auto mask = BitCast(d, Load(du, kMaskRight));
++  const auto bias = Set(d, 0.16f / kInputScaling);
++  auto lo = Load(d, row);
++  auto hi = Load(d, row + 4);
++  hf = gamma = Zero(d);
++  for (int dy = 0; dy < 8; ++dy) {
++    const float* next = dy == 7 ? row : row + stride;
++    const auto lo_next = Load(d, next);
++    const auto hi_next = Load(d, next + 4);
++    hf = Add(hf, AbsDiff(lo, LoadU(d, row + 1)));
++    hf = Add(hf, AbsDiff(lo, lo_next));
++    hf = Add(hf, And(mask, AbsDiff(hi, LoadU(d, row + 5))));
++    hf = Add(hf, AbsDiff(hi, hi_next));
++    gamma = Add(gamma, RatioOfDerivativesOfCubicRootToSimpleGamma<true>(
++                           d, Add(lo, bias)));
++    gamma = Add(gamma, RatioOfDerivativesOfCubicRootToSimpleGamma<true>(
++                           d, Add(hi, bias)));
++    row = next;
++    lo = lo_next;
++    hi = hi_next;
++  }
++}
++#endif
++
+ void PerBlockModulations(const float y_quant_01, const RowBuffer<float>& input,
+                          const size_t yb0, const size_t yblen,
+                          RowBuffer<float>* aq_map) {
+@@ -346,7 +399,30 @@ void PerBlockModulations(const float y_quant_01, const RowBuffer<float>& input,
+     const size_t y = yb * 8;
+     float* const JPEGLI_RESTRICT row_out = aq_map->Row(yb);
+     const HWY_CAPPED(float, 8) df;
+-    for (size_t ix = 0; ix < aq_map->xsize(); ix++) {
++    size_t ix = 0;
++#if HWY_TARGET == HWY_WASM
++    const float* const row = input.Row(y);
++    const auto sumcoeff = Set(df, -2.0052193233688884f * kInputScaling / 112.0);
++    const auto scale = Set(df, kInputScaling / 64.0f);
++    const auto gamma = Set(df, -0.15526878023684174f * kInvLog2e);
++    for (; ix + 4 <= aq_map->xsize(); ix += 4) {
++      // Use one lane per block for mask, logarithm and exponentiation.
++      hwy::HWY_NAMESPACE::Vec<HWY_FULL(float)> h[4], g[4];
++      for (size_t j = 0; j < 4; ++j) {
++        BlockModulationSums(df, row + 8 * (ix + j), input.stride(), h[j], g[j]);
++      }
++      const auto hf = SumFourBlocks<false>(df, h[0], h[1], h[2], h[3]);
++      const auto ratio = SumFourBlocks<false>(df, g[0], g[1], g[2], g[3]);
++      auto val = ComputeMask(df, Load(df, row_out + ix));
++      val = MulAdd(hf, sumcoeff, val);
++      val = MulAdd(gamma, FastLog2f(df, Mul(ratio, scale)), val);
++      const auto exp = FastPow2f(df, Mul(val, Set(df, 1.442695041f)));
++      const auto field = MulAdd(exp, Set(df, mul), Set(df, add));
++      Store(Max(Zero(df), Sub(Div(Set(df, 0.6f), field), Set(df, 1.f))),
++            df, row_out + ix);
++    }
++#endif
++    for (; ix < aq_map->xsize(); ix++) {
+       size_t x = ix * 8;
+       auto out_val = Set(df, row_out[ix]);
+       out_val = ComputeMask(df, out_val);
+@@ -354,7 +430,8 @@ void PerBlockModulations(const float y_quant_01, const RowBuffer<float>& input,
+       out_val = GammaModulation(df, x, y, input, out_val);
+       // We want multiplicative quantization field, so everything
+       // until this point has been modulating the exponent.
+-      row_out[ix] = FastPow2f(GetLane(out_val) * 1.442695041f) * mul + add;
++      const float field = FastPow2f(GetLane(out_val) * 1.442695041f) * mul + add;
++      row_out[ix] = std::max(0.0f, (0.6f / field) - 1.0f);
+     }
+   }
+ }
+@@ -457,28 +534,73 @@ void ComputePreErosion(const RowBuffer<float>& input, const size_t xsize,
+   static const float limit = 0.2f;
+   // Computes image (padded to multiple of 8x8) of local pixel differences.
+   // Subsample both directions by 4.
++  const auto match_gamma_offset_v = Set(df, match_gamma_offset);
++  const auto quarter = Set(df, 0.25f);
++  using V = hwy::HWY_NAMESPACE::Vec<HWY_CAPPED(float, 8)>;
++  const auto local_diff = [&](V in, V in_r, V in_l, V in_t, V in_b) {
++    const auto base = Mul(quarter, Add(Add(in_r, in_l), Add(in_t, in_b)));
++    const auto gammacv =
++        RatioOfDerivativesOfCubicRootToSimpleGamma</*invert=*/false>(
++            df, Add(in, match_gamma_offset_v));
++    auto diff = Mul(gammacv, Sub(in, base));
++    diff = Mul(diff, diff);
++    return MaskingSqrt(df, Min(diff, Set(df, limit)));
++  };
++#if HWY_TARGET == HWY_WASM
++  // Streaming input and padding guarantee whole 4x4 groups. Read the
++  // circular buffer's row pointers once, then accumulate down columns
++  // in registers instead of materializing each partial sum in diff_buffer.
++  (void)diff_buffer;
++  for (size_t iy = 0; iy < ylen; iy += 4) {
++    const size_t y = y0 + iy;
++    const size_t y_out = y0_out + iy / 4;
++    float* const row_out = pre_erosion->Row(y_out);
++    const float* const rows[6] = {input.Row(y - 1), input.Row(y),
++                                  input.Row(y + 1), input.Row(y + 2),
++                                  input.Row(y + 3), input.Row(y + 4)};
++    const auto sum4x4 = [&](size_t x) {
++      V above = Load(df, rows[0] + x);
++      V center = Load(df, rows[1] + x);
++      V sum = Zero(df);
++      for (int i = 1; i <= 4; ++i) {
++        const V below = Load(df, rows[i + 1] + x);
++        const V diff =
++            local_diff(center, LoadU(df, rows[i] + x + 1),
++                       LoadU(df, rows[i] + x - 1), above, below);
++        sum = i == 1 ? diff : Add(diff, sum);
++        above = center;
++        center = below;
++      }
++      return sum;
++    };
++    size_t x = 0;
++    for (; x + 16 <= xsize; x += 16) {
++      const V sum = SumFourBlocks<true>(df, sum4x4(x), sum4x4(x + 4),
++                                        sum4x4(x + 8), sum4x4(x + 12));
++      Store(Mul(sum, quarter), df, row_out + x / 4);
++    }
++    for (; x < xsize; x += 4) {
++      const V sum = sum4x4(x);
++      row_out[x / 4] = (GetLane(sum) + ExtractLane(sum, 1) +
++                        ExtractLane(sum, 2) + ExtractLane(sum, 3)) *
++                       0.25f;
++    }
++    pre_erosion->PadRow(y_out, xsize_out, border);
++  }
++#else
+   for (size_t iy = 0; iy < ylen; ++iy) {
+     size_t y = y0 + iy;
+     const float* row_in = input.Row(y);
+     const float* row_in1 = input.Row(y + 1);
+     const float* row_in2 = input.Row(y - 1);
+     float* JPEGLI_RESTRICT row_out = diff_buffer;
+-    const auto match_gamma_offset_v = Set(df, match_gamma_offset);
+-    const auto quarter = Set(df, 0.25f);
+     for (size_t x = 0; x < xsize; x += Lanes(df)) {
+       const auto in = LoadU(df, row_in + x);
+       const auto in_r = LoadU(df, row_in + x + 1);
+       const auto in_l = LoadU(df, row_in + x - 1);
+       const auto in_t = LoadU(df, row_in2 + x);
+       const auto in_b = LoadU(df, row_in1 + x);
+-      const auto base = Mul(quarter, Add(Add(in_r, in_l), Add(in_t, in_b)));
+-      const auto gammacv =
+-          RatioOfDerivativesOfCubicRootToSimpleGamma</*invert=*/false>(
+-              df, Add(in, match_gamma_offset_v));
+-      auto diff = Mul(gammacv, Sub(in, base));
+-      diff = Mul(diff, diff);
+-      diff = Min(diff, Set(df, limit));
+-      diff = MaskingSqrt(df, diff);
++      auto diff = local_diff(in, in_r, in_l, in_t, in_b);
+       if ((iy & 3) != 0) {
+         diff = Add(diff, LoadU(df, row_out + x));
+       }
+@@ -495,6 +617,7 @@ void ComputePreErosion(const RowBuffer<float>& input, const size_t xsize,
+       pre_erosion->PadRow(y_out, xsize_out, border);
+     }
+   }
++#endif
+ }
+ 
+ }  // namespace
+@@ -559,12 +682,7 @@ void ComputeAdaptiveQuantField(j_compress_ptr cinfo) {
+   (m->pre_erosion, yb0, yblen, &m->fuzzy_erosion_tmp, &m->quant_field);
+   HWY_DYNAMIC_DISPATCH(PerBlockModulations)
+   (y_quant_01, input, yb0, yblen, &m->quant_field);
+-  for (int y = 0; y < cinfo->max_v_samp_factor; ++y) {
+-    float* row = m->quant_field.Row(yb0 + y);
+-    for (size_t x = 0; x < xsize_blocks; ++x) {
+-      row[x] = std::max(0.0f, (0.6f / row[x]) - 1.0f);
+-    }
+-  }
++
+ }
+ 
+ }  // namespace jpegli
+diff --git a/lib/jpegli/bit_writer.cc b/lib/jpegli/bit_writer.cc
+index 8360bf8..b8b5cf6 100644
+--- a/lib/jpegli/bit_writer.cc
++++ b/lib/jpegli/bit_writer.cc
+@@ -54,7 +54,7 @@ void JumpToByteBoundary(JpegBitWriter* bw) {
+   if (n_bits > 0) {
+     WriteBits(bw, n_bits, (1u << n_bits) - 1);
+   }
+-  bw->put_buffer <<= bw->free_bits;
++  if (bw->free_bits != 64) bw->put_buffer <<= bw->free_bits;
+   while (bw->free_bits <= 56) {
+     int c = (bw->put_buffer >> 56) & 0xFF;
+     EmitByte(bw, c);
+diff --git a/lib/jpegli/bit_writer.h b/lib/jpegli/bit_writer.h
+index 8675b95..a30c750 100644
+--- a/lib/jpegli/bit_writer.h
++++ b/lib/jpegli/bit_writer.h
+@@ -90,7 +90,9 @@ static JPEGLI_INLINE void WriteBits(JpegBitWriter* bw, int nbits,
+     bw->put_buffer |= (bits >> -bw->free_bits);
+     DischargeBitBuffer(bw);
+     bw->free_bits += 64;
+-    bw->put_buffer = nbits;
++    // Only the low (64 - free_bits) bits remain live after a flush.
++    bw->put_buffer = bits;
++    return;
+   }
+   bw->put_buffer <<= nbits;
+   bw->put_buffer |= bits;
+diff --git a/lib/jpegli/bitstream.cc b/lib/jpegli/bitstream.cc
+index 6deb5a3..629212f 100644
+--- a/lib/jpegli/bitstream.cc
++++ b/lib/jpegli/bitstream.cc
+@@ -315,6 +315,44 @@ JPEGLI_INLINE void EmitMarker(JpegBitWriter* bw, int marker) {
+   bw->data[bw->pos++] = marker;
+ }
+ 
++#if defined(__wasm_simd128__)
++// Keep the accumulator local to the batch so writes into the destination
++// cannot force reloads of the bit writer state. A token consumes at most
++// 16 Huffman bits plus 15 extra bits, so a pair fits in a single write.
++JPEGLI_INLINE void WriteTokenBatch(JpegBitWriter* bw, const Token* tokens,
++                                  size_t count, const HuffmanCodeTable* tables,
++                                  const uint8_t* context_map,
++                                  const HuffmanCodeTable* common) {
++  JpegBitWriter local = *bw;
++  size_t i = 0;
++  for (; i + 1 < count; i += 2) {
++    const Token a = tokens[i];
++    const Token b = tokens[i + 1];
++    const auto* ca = common ? common : &tables[context_map[a.context]];
++    const auto* cb = common ? common : &tables[context_map[b.context]];
++    const int na = ca->depth[a.symbol];
++    const int nb = cb->depth[b.symbol];
++    const uint64_t va = ca->code[a.symbol] | a.bits;
++    const uint64_t vb = cb->code[b.symbol] | b.bits;
++    if (JPEGLI_UNLIKELY((na == 0) | (nb == 0))) local.healthy = false;
++    WriteBits(&local, na + nb, (va << nb) | vb);
++  }
++  if (i < count) {
++    const Token t = tokens[i];
++    const auto* code = common ? common : &tables[context_map[t.context]];
++    WriteBits(&local, code->depth[t.symbol], code->code[t.symbol] | t.bits);
++  }
++  *bw = local;
++}
++
++// The first input byte is the most significant of the returned bits.
++// The token allocator supplies eight padding bytes for the final load.
++JPEGLI_INLINE uint32_t PackRefBits(const uint8_t* src, int nbits) {
++  return static_cast<uint32_t>((LoadLE64(src) * 0x8040201008040201ULL) >> 56) >>
++         (8 - nbits);
++}
++#endif
++
+ void WriteTokens(j_compress_ptr cinfo, int scan_index, JpegBitWriter* bw) {
+   jpeg_comp_master* m = cinfo->master;
+   HuffmanCodeTable* coding_tables = &m->coding_tables[0];
+@@ -334,6 +372,29 @@ void WriteTokens(j_compress_ptr cinfo, int scan_index, JpegBitWriter* bw) {
+           total_tokens < sti.token_offset ? sti.token_offset - total_tokens : 0;
+       size_t end_ix = std::min(sti.token_offset + sti.num_tokens - total_tokens,
+                                num_tokens);
++#if defined(__wasm_simd128__)
++      if (sti.restart_interval == 0) {
++        // Progressive AC scans use a single table for the entire scan.
++        const bool single = cinfo->scan_info[scan_index].Ss > 0;
++        const auto* common =
++            single ? &coding_tables[context_map[m->ac_ctx_offset[scan_index]]]
++                   : nullptr;
++        while (start_ix < end_ix) {
++          // Reserve an extra 16 bytes for a pending 64-bit word including
++          // worst-case byte stuffing, and eight bytes per token.
++          if (bw->len - bw->pos < 24 && !EmptyBitWriterBuffer(bw)) {
++            JPEGLI_ERROR("Output suspension is not supported in finish_compress");
++          }
++          const size_t n =
++              std::min(end_ix - start_ix, (bw->len - bw->pos - 16) / 8);
++          WriteTokenBatch(bw, tokens + start_ix, n, coding_tables, context_map,
++                          common);
++          start_ix += n;
++        }
++        total_tokens += num_tokens;
++        continue;
++      }
++#endif
+       size_t cycle_len = bw->len / 8;
+       size_t next_cycle = cycle_len;
+       for (size_t i = start_ix; i < end_ix; ++i) {
+@@ -367,6 +428,45 @@ void WriteACRefinementTokens(j_compress_ptr cinfo, int scan_index,
+   const ScanTokenInfo& sti = m->scan_token_info[scan_index];
+   const uint8_t context = m->ac_ctx_offset[scan_index];
+   const HuffmanCodeTable* code = &m->coding_tables[m->context_map[context]];
++#if defined(__wasm_simd128__)
++  if (sti.restart_interval == 0) {
++    // Avoid stack reloads on every symbol. A refinement token needs up to
++    // 30 prefix bits and 255 correction bits. Even with byte stuffing this
++    // consumes <= 72 bytes plus at most 16 bytes from a previous token.
++    const uint8_t* ref = sti.refbits;
++    const uint16_t* runs = sti.eobruns;
++    size_t i = 0;
++    while (i < sti.num_tokens) {
++      if (bw->len - bw->pos < 88 && !EmptyBitWriterBuffer(bw)) {
++        JPEGLI_ERROR("Output suspension is not supported in finish_compress");
++      }
++      const size_t end = std::min(sti.num_tokens, i + (bw->len - bw->pos - 16) / 72);
++      JpegBitWriter local = *bw;
++      for (; i < end; ++i) {
++        const RefToken t = sti.tokens[i];
++        const unsigned sym = t.symbol & 253;
++        uint32_t bits = (t.symbol >> 1) & 1;
++        if ((sym & 1) == 0 && sym - 1u < 239) bits = *runs++;
++        const int depth = code->depth[sym];
++        if (JPEGLI_UNLIKELY(depth == 0)) local.healthy = false;
++        const uint64_t prefix = code->code[sym] | bits;
++        int left = t.refbits;
++        int n = std::min(left, 8);
++        WriteBits(&local, depth + n, (prefix << n) | PackRefBits(ref, n));
++        ref += n;
++        left -= n;
++        while (JPEGLI_UNLIKELY(left != 0)) {
++          n = std::min(left, 8);
++          WriteBits(&local, n, PackRefBits(ref, n));
++          ref += n;
++          left -= n;
++        }
++      }
++      *bw = local;
++    }
++    return;
++  }
++#endif
+   size_t cycle_len = bw->len / 64;
+   size_t next_cycle = cycle_len;
+   size_t refbit_idx = 0;
+@@ -384,6 +484,29 @@ void WriteACRefinementTokens(j_compress_ptr cinfo, int scan_index,
+     }
+     RefToken t = sti.tokens[i];
+     int symbol = t.symbol & 253;
++#if defined(__wasm_simd128__)
++    uint32_t bits = (t.symbol >> 1) & 1;
++    if ((symbol & 1) == 0 && symbol > 0 && symbol < 0xf0) {
++      bits = sti.eobruns[eobrun_idx++];
++    }
++    const int depth = code->depth[symbol];
++    if (JPEGLI_UNLIKELY(depth == 0)) bw->healthy = false;
++    const uint64_t prefix = code->code[symbol] | bits;
++    // Combine the symbol and its correction bits in the common case.
++    // Only a long correction run needs additional writes.
++    int left = t.refbits;
++    int n = std::min(left, 8);
++    WriteBits(bw, depth + n,
++              (prefix << n) | PackRefBits(sti.refbits + refbit_idx, n));
++    refbit_idx += n;
++    left -= n;
++    while (left) {
++      n = std::min(left, 8);
++      WriteBits(bw, n, PackRefBits(sti.refbits + refbit_idx, n));
++      refbit_idx += n;
++      left -= n;
++    }
++#else
+     uint16_t bits = 0;
+     if ((symbol & 1) == 0) {
+       int r = symbol >> 4;
+@@ -397,6 +520,7 @@ void WriteACRefinementTokens(j_compress_ptr cinfo, int scan_index,
+     for (int j = 0; j < t.refbits; ++j) {
+       WriteBits(bw, 1, sti.refbits[refbit_idx++]);
+     }
++#endif
+     if (--next_cycle == 0) {
+       if (!EmptyBitWriterBuffer(bw)) {
+         JPEGLI_ERROR("Output suspension is not supported in finish_compress");
+diff --git a/lib/jpegli/color_transform.cc b/lib/jpegli/color_transform.cc
+index 7af318e..98f5dfa 100644
+--- a/lib/jpegli/color_transform.cc
++++ b/lib/jpegli/color_transform.cc
+@@ -107,15 +107,9 @@ void YCCKToCMYK(float* row[kMaxComponents], size_t xsize) {
+   }
+ }
+ 
+-template <int kRed, int kGreen, int kBlue>
+-void ExtRGBToYCbCr(float* row[kMaxComponents], size_t xsize) {
+-  const HWY_CAPPED(float, 8) df;
+-  const float* row_r = row[kRed];
+-  const float* row_g = row[kGreen];
+-  const float* row_b = row[kBlue];
+-  float* row_y = row[0];
+-  float* row_cb = row[1];
+-  float* row_cr = row[2];
++template <class D, class V>
++HWY_INLINE void StoreYCbCr(D df, V r, V g, V b, float* row[kMaxComponents],
++                           size_t x) {
+   // Full-range BT.601 as defined by JFIF Clause 7:
+   // https://www.itu.int/rec/T-REC-T.871-201105-I/en
+   const auto c128 = Set(df, 128.0f);
+@@ -129,24 +123,63 @@ void ExtRGBToYCbCr(float* row[kMaxComponents], size_t xsize) {
+   const auto kNormR = Div(Set(df, 1.0f), (Add(kAmpR, Add(kG, kB))));
+   const auto kNormB = Div(Set(df, 1.0f), (Add(kR, Add(kG, kAmpB))));
+ 
++  const auto r_base = Mul(r, kR);
++  const auto r_diff = Mul(r, kDiffR);
++  const auto g_base = Mul(g, kG);
++  const auto b_base = Mul(b, kB);
++  const auto b_diff = Mul(b, kDiffB);
++  const auto y_base = Add(r_base, Add(g_base, b_base));
++  const auto cb_vec = MulAdd(Sub(b_diff, y_base), kNormB, c128);
++  const auto cr_vec = MulAdd(Sub(r_diff, y_base), kNormR, c128);
++  Store(y_base, df, row[0] + x);
++  Store(cb_vec, df, row[1] + x);
++  Store(cr_vec, df, row[2] + x);
++}
++
++template <int kRed, int kGreen, int kBlue>
++void ExtRGBToYCbCr(float* row[kMaxComponents], size_t xsize) {
++  const HWY_CAPPED(float, 8) df;
+   for (size_t x = 0; x < xsize; x += Lanes(df)) {
+-    const auto r = Load(df, row_r + x);
+-    const auto g = Load(df, row_g + x);
+-    const auto b = Load(df, row_b + x);
+-    const auto r_base = Mul(r, kR);
+-    const auto r_diff = Mul(r, kDiffR);
+-    const auto g_base = Mul(g, kG);
+-    const auto b_base = Mul(b, kB);
+-    const auto b_diff = Mul(b, kDiffB);
+-    const auto y_base = Add(r_base, Add(g_base, b_base));
+-    const auto cb_vec = MulAdd(Sub(b_diff, y_base), kNormB, c128);
+-    const auto cr_vec = MulAdd(Sub(r_diff, y_base), kNormR, c128);
+-    Store(y_base, df, row_y + x);
+-    Store(cb_vec, df, row_cb + x);
+-    Store(cr_vec, df, row_cr + x);
++    StoreYCbCr(df, Load(df, row[kRed] + x), Load(df, row[kGreen] + x),
++               Load(df, row[kBlue] + x), row, x);
+   }
+ }
+ 
++#if HWY_TARGET == HWY_WASM && defined(JCS_ALPHA_EXTENSIONS)
++void ReadRGBA8AsYCbCr(const uint8_t* rgba, size_t len, float** row) {
++  const HWY_FULL(float) df;
++  const HWY_FULL(int32_t) di;
++  const HWY_FULL(uint8_t) du8;
++  // One opaque mask load per scanline keeps the conversions signed.
++  // With a literal 255 LLVM sees a nonnegative result and changes all
++  // three conversions to f32x4.convert_i32x4_u, expensive on x86 V8.
++  // The arithmetic shifts may copy the alpha sign bit, but the low
++  // eight bits are still exactly R, G or B. These integers convert to
++  // binary32 without rounding. The BT.601 evaluation below is unchanged.
++  const volatile int32_t byte_mask = 255;
++  const auto mask = Set(di, static_cast<int32_t>(byte_mask));
++  const auto convert = [&](const uint8_t* src, size_t x) {
++    const auto rgba32 = BitCast(di, LoadU(du8, src));
++    using hwy::HWY_NAMESPACE::ShiftRight;
++    const auto r = ConvertTo(df, And(rgba32, mask));
++    const auto g = ConvertTo(df, And(ShiftRight<8>(rgba32), mask));
++    const auto b = ConvertTo(df, And(ShiftRight<16>(rgba32), mask));
++    StoreYCbCr(df, r, g, b, row, x);
++  };
++  size_t x = 0;
++  for (; x + 4 <= len; x += 4) {
++    convert(rgba + 4 * x, x);
++  }
++  if (x < len) {
++    // The destination rows are padded to DCTSIZE. Input rows may end at
++    // the end of WASM memory, so only read the remaining 1..3 pixels.
++    uint8_t tail[16] = {};
++    memcpy(tail, rgba + 4 * x, 4 * (len - x));
++    convert(tail, x);
++  }
++}
++#endif
++
+ void RGBToYCbCr(float* row[kMaxComponents], size_t xsize) {
+   ExtRGBToYCbCr<0, 1, 2>(row, xsize);
+ }
+@@ -198,6 +231,12 @@ HWY_EXPORT(BGRToYCbCr);
+ HWY_EXPORT(ARGBToYCbCr);
+ HWY_EXPORT(ABGRToYCbCr);
+ 
++#if HWY_STATIC_TARGET == HWY_WASM && defined(JCS_ALPHA_EXTENSIONS)
++void ReadRGBA8AsYCbCr(const uint8_t* rgba, size_t len, float** row) {
++  HWY_STATIC_DISPATCH(ReadRGBA8AsYCbCr)(rgba, len, row);
++}
++#endif
++
+ bool CheckColorSpaceComponents(int num_components, J_COLOR_SPACE colorspace) {
+   switch (colorspace) {
+     case JCS_GRAYSCALE:
+diff --git a/lib/jpegli/color_transform.h b/lib/jpegli/color_transform.h
+index 8f9e53e..9df0324 100644
+--- a/lib/jpegli/color_transform.h
++++ b/lib/jpegli/color_transform.h
+@@ -7,11 +7,19 @@
+ #ifndef JPEGLI_LIB_JPEGLI_COLOR_TRANSFORM_H_
+ #define JPEGLI_LIB_JPEGLI_COLOR_TRANSFORM_H_
+ 
++#include <cstddef>
++#include <cstdint>
++#include <hwy/detect_targets.h>
++
+ #include "lib/base/compiler_specific.h"
+ #include "lib/jpegli/common.h"
+ 
+ namespace jpegli {
+ 
++#if HWY_STATIC_TARGET == HWY_WASM && defined(JCS_ALPHA_EXTENSIONS)
++void ReadRGBA8AsYCbCr(const uint8_t* rgba, size_t len, float** row);
++#endif
++
+ void ChooseColorTransform(j_compress_ptr cinfo);
+ 
+ void ChooseColorTransform(j_decompress_ptr cinfo);
+diff --git a/lib/jpegli/dct-inl.h b/lib/jpegli/dct-inl.h
+index 6f63723..cbaa8c5 100644
+--- a/lib/jpegli/dct-inl.h
++++ b/lib/jpegli/dct-inl.h
+@@ -173,7 +173,7 @@ struct DCT1DImpl<2> {
+ 
+ template <size_t N>
+ struct DCT1DImpl {
+-  void operator()(float* JPEGLI_RESTRICT mem) {
++  JPEGLI_INLINE void operator()(float* JPEGLI_RESTRICT mem) {
+     HWY_ALIGN float tmp[N * 8];
+     AddReverse<N / 2>(mem, mem + N * 4, tmp);
+     DCT1DImpl<N / 2>()(tmp);
+@@ -185,8 +185,9 @@ struct DCT1DImpl {
+   }
+ };
+ 
+-void DCT1D(const float* JPEGLI_RESTRICT pixels, size_t pixels_stride,
+-           float* JPEGLI_RESTRICT output) {
++template <bool kScale = true>
++JPEGLI_INLINE void DCT1D(const float* JPEGLI_RESTRICT pixels,
++                         size_t pixels_stride, float* JPEGLI_RESTRICT output) {
+   HWY_CAPPED(float, 8) d8;
+   HWY_ALIGN float tmp[64];
+   for (size_t i = 0; i < 8; i += Lanes(d8)) {
+@@ -195,9 +196,253 @@ void DCT1D(const float* JPEGLI_RESTRICT pixels, size_t pixels_stride,
+     // and this is performance-critical.
+     LoadFromBlock(pixels, pixels_stride, i, tmp);
+     DCT1DImpl<8>()(tmp);
+-    StoreToBlockAndScale(tmp, output, i);
++    if (kScale) {
++      StoreToBlockAndScale(tmp, output, i);
++    } else {
++      for (size_t j = 0; j < 8; ++j) {
++        StoreU(Load(d8, tmp + j * 8), d8, output + j * 8 + i);
++      }
++    }
++  }
++}
++
++#if HWY_TARGET == HWY_WASM && defined(JCS_ALPHA_EXTENSIONS)
++// Keep the second DCT in column order. Transpose the two quantizer tables
++// once per component per iMCU row instead of transposing every 8x8 result.
++struct WasmDctTables {
++  HWY_ALIGN float q[64];
++  HWY_ALIGN float bias_mul[64];
++  float ac_offset;
++  float dc_q;
++#if defined(JPEGLI_WASM_RGBA_ONLY) && !defined(__EMSCRIPTEN_PTHREADS__)
++  v128_t high_factor;
++  v128_t high_bias;
++#endif
++};
++
++// Only the 8-bit RGBA path uses this helper. For a bounded binary32 x
++// in [-2^22,2^22), x + 1.5*2^23 rounds to a float with unit spacing.
++// The low halfword of its bit pattern gives the signed 16-bit result.
++JPEGLI_INLINE int16_t RoundWasmDC(float dc) {
++  // For |dc| >= 1, its integer part is at least half its value.
++  // Subtracting it is exact. Restore the sign with integer arithmetic.
++  const float mag = std::abs(dc);
++  const float whole = std::floor(mag);
++  const int n = __builtin_bit_cast(int, whole + 12582912.0f) - 0x4b400000;
++  const int sign = __builtin_bit_cast(int, dc) >> 31;
++  const int rounded = n + int(mag - whole >= 0.5f);
++  return static_cast<int16_t>((rounded ^ sign) - sign);
++}
++
++// Only for the 8-bit RGBA -> YCbCr path. Here the DC dead zone is zero and
++// the offset of all 63 AC coefficients is constant within each component.
++#if defined(JPEGLI_WASM_RGBA_ONLY) && !defined(__EMSCRIPTEN_PTHREADS__)
++template <bool kCorner = false, bool kPacked = false>
++#endif
++JPEGLI_MAYBE_UNUSED bool ComputeWasmZigZagBlock(
++    const float* JPEGLI_RESTRICT pixels, size_t stride,
++    const WasmDctTables& tables, float aq_strength,
++    int16_t* JPEGLI_RESTRICT out) {
++  // Compare the first pixel with the bottom-right four. Most photos fail this
++  // test immediately. Only a bitwise match of *all* 64 floats skips the DCT.
++  const v128_t first = wasm_v128_load32_splat(pixels);
++  const float* last = pixels + 7 * stride;
++  if (!wasm_v128_any_true(wasm_v128_xor(first, wasm_v128_load(last + 4)))) {
++    auto mismatch = wasm_v128_xor(first, wasm_v128_load(last));
++    for (int y = 0; y < 7; ++y) {
++      const float* row = pixels + y * stride;
++      const auto a = wasm_v128_xor(first, wasm_v128_load(row));
++      const auto b = wasm_v128_xor(first, wasm_v128_load(row + 4));
++      mismatch = wasm_v128_or(mismatch, wasm_v128_or(a, b));
++    }
++    if (!wasm_v128_any_true(mismatch)) {
++      // The DC path sums identical pairs three times and scales by 1/8
++      // on each axis, both exact in this input range. All ACs are zero.
++#if defined(JPEGLI_WASM_RGBA_ONLY) && !defined(__EMSCRIPTEN_PTHREADS__)
++      if (kPacked) {
++        out[0] = RoundWasmDC((pixels[0] - 128.f) * tables.dc_q);
++        out[1] = out[2] = 0;
++        return false;
++      }
++#endif
++      for (int i = 0; i < 64; i += 8) {
++        wasm_v128_store(out + i, wasm_i16x8_splat(0));
++      }
++      out[0] = RoundWasmDC((pixels[0] - 128.f) * tables.dc_q);
++      return false;
++    }
++  }
++  // Keep both axes unscaled. The original first-pass division by eight
++  // is exact here: RGBA8 -> YCbCr and box filtering give a binary grid
++  // no finer than 2^-30, and every DCT path has at most 3 multipliers,
++  // each with <= 24 fractional bits. Even after /8 this is >= 2^-105.
++  // Separate binary32 operations commute with scaling by eight except
++  // at underflow. See table initialization for why AC rounding is safe.
++  HWY_ALIGN float tmp[64], transposed[64];
++  DCT1D<false>(pixels, stride, tmp);
++  const float* coeff = tmp;
++#if defined(JPEGLI_WASM_RGBA_ONLY) && !defined(__EMSCRIPTEN_PTHREADS__)
++  // Leave the high rows in the first-pass layout until the joint
++  // frequency test fails. Each half writes four disjoint lanes per row.
++  const auto horizontal = [&](size_t off) {
++    const HWY_CAPPED(float, 4) d;
++    for (size_t m = 0; m < 8; m += 4) {
++      const float* from = tmp + 8 * off + m;
++      const auto a = Load(d, from);
++      const auto b = Load(d, from + 8);
++      const auto c = Load(d, from + 16);
++      const auto e = Load(d, from + 24);
++      const auto ac0 = InterleaveLower(d, a, c);
++      const auto be0 = InterleaveLower(d, b, e);
++      const auto ac1 = InterleaveUpper(d, a, c);
++      const auto be1 = InterleaveUpper(d, b, e);
++      float* to = transposed + 8 * m + off;
++      Store(InterleaveLower(d, ac0, be0), d, to);
++      Store(InterleaveUpper(d, ac0, be0), d, to + 8);
++      Store(InterleaveLower(d, ac1, be1), d, to + 16);
++      Store(InterleaveUpper(d, ac1, be1), d, to + 24);
++    }
++    DCT1DImpl<8>()(transposed + off);
++  };
++  if (kCorner) {
++    horizontal(0);
++    coeff = transposed;
++  } else
++#endif
++  {
++    Transpose8x8Block(tmp, transposed);
++    DCT1D<false>(transposed, 8, tmp);
+   }
++
++  const v128_t aq = wasm_f32x4_splat(aq_strength);
++  const v128_t offset = wasm_f32x4_splat(tables.ac_offset);
++  const auto scaled = [&](int k) {
++    return wasm_f32x4_mul(wasm_v128_load(coeff + k),
++                          wasm_v128_load(tables.q + k));
++  };
++  const auto retained = [&](int k, v128_t value) {
++    const v128_t threshold = wasm_f32x4_add(
++        offset, wasm_f32x4_mul(wasm_v128_load(tables.bias_mul + k), aq));
++    return wasm_f32x4_ge(wasm_f32x4_abs(value), threshold);
++  };
++  const auto quantize = [&](int k) {
++    const v128_t qval = scaled(k);
++    const v128_t keep = retained(k, qval);
++    // For |qval| < 2^22, adding 1.5*2^23 gives a binary32 number with
++    // unit spacing. Subtracting the bias as integers exactly reproduces
++    // nearest-even rounding, without a saturating float-to-int conversion.
++    // The 8-bit input and q <= 8 keep all ACs well inside this range.
++    const v128_t biased = wasm_f32x4_add(qval, wasm_f32x4_splat(12582912.f));
++    return wasm_v128_and(
++        keep, wasm_i32x4_sub(biased, wasm_i32x4_splat(0x4b400000)));
++  };
++  // Each vector holds four vertical frequencies from two adjacent columns.
++  const auto pair = [&](int k) {
++    return wasm_i16x8_narrow_i32x4(quantize(k), quantize(k + 8));
++  };
++  const auto p0 = pair(0);
++  const auto p1 = pair(16);
++
++  // Same kJPEGNaturalOrder permutation. Emit each contiguous group once
++  // its sources exist so the second half of the quantizer tables need
++  // not be loaded before the first store. The first four pairs hold
++  // vertical frequencies 0..3, which suffice for groups 0 and 24.
++  wasm_v128_store(out, wasm_i16x8_shuffle(p0, p1, 0, 4, 1, 2, 5, 8, 12, 9));
++#if defined(JPEGLI_WASM_RGBA_ONLY) && !defined(__EMSCRIPTEN_PTHREADS__)
++  if (kCorner) {
++    // Square and reduce each vertical high-frequency row before transposing.
++    // Pair x with x+4, then sum even/odd, then sum all eight. Each term
++    // sees one multiply and three adds. Lanes are rows 4, 5, 6 and 7.
++    const auto squares = [&](int y) {
++      const auto l = wasm_v128_load(tmp + 8 * y);
++      const auto r = wasm_v128_load(tmp + 8 * y + 4);
++      return wasm_f32x4_add(wasm_f32x4_mul(l, l), wasm_f32x4_mul(r, r));
++    };
++    const auto fold = [](v128_t a, v128_t b) {
++      return wasm_f32x4_add(wasm_i32x4_shuffle(a, b, 0, 1, 4, 5),
++                            wasm_i32x4_shuffle(a, b, 2, 3, 6, 7));
++    };
++    const auto u = fold(squares(4), squares(5));
++    const auto v = fold(squares(6), squares(7));
++    const auto energy = wasm_f32x4_add(
++        wasm_i32x4_shuffle(u, v, 0, 2, 4, 6),
++        wasm_i32x4_shuffle(u, v, 1, 3, 5, 7));
++    // Each horizontal DCT row has squared norm < 8.001. Use 9 to
++    // include all binary32 roundoff and require a strict comparison.
++    const auto low = wasm_f32x4_add(offset, wasm_f32x4_mul(tables.high_bias, aq));
++    const auto high_clear = wasm_v128_and(
++        wasm_f32x4_ge(low, wasm_f32x4_splat(0.5f)),
++        wasm_f32x4_lt(wasm_f32x4_mul(energy, tables.high_factor),
++                      wasm_f32x4_mul(low, low)));
++
++    // The other sixteen high ACs already have their exact DCT. Test the
++    // original masks directly, without integer rounding or packing.
++    const auto x4 = wasm_v128_or(retained(32, scaled(32)), retained(40, scaled(40)));
++    const auto x6 = wasm_v128_or(retained(48, scaled(48)), retained(56, scaled(56)));
++    const auto pass = wasm_v128_andnot(high_clear, wasm_v128_or(x4, x6));
++    if (aq_strength >= 0.f && wasm_i32x4_all_true(pass)) {
++      // Zigzag 0,1,2 use p0 lanes 0,4,1. The other 48 ACs are
++      // provably zero, so the remaining 13 slots are sufficient.
++      const auto rest = wasm_v128_and(p0,
++          wasm_i16x8_const(0, 0, -1, -1, 0, -1, -1, -1));
++      if (kPacked && !wasm_v128_any_true(wasm_v128_or(p1, rest))) {
++        out[0] = RoundWasmDC((coeff[0] * (1.f / 64) - 128.f) * tables.dc_q);
++        return false;
++      }
++      const auto zero = wasm_i16x8_splat(0);
++      wasm_v128_store(out + 8, wasm_v128_and(
++          wasm_i16x8_shuffle(p0, p1, 6, 3, 0, 7, 10, 13, 0, 0),
++          wasm_i16x8_const(-1, -1, 0, -1, -1, -1, 0, 0)));
++      wasm_v128_store(out + 16,
++                      wasm_i16x8_shuffle(p1, zero, 8, 6, 3, 8, 8, 8, 8, 8));
++      wasm_v128_store(out + 24,
++                      wasm_i16x8_shuffle(p1, zero, 7, 8, 9, 10, 11, 12, 13, 14));
++      for (int k = 32; k < 64; k += 8) wasm_v128_store(out + k, zero);
++      out[0] = RoundWasmDC((coeff[0] * (1.f / 64) - 128.f) * tables.dc_q);
++      return true;
++    }
++    horizontal(4);
++  }
++#endif
++  const auto p2 = pair(32);
++  const auto p3 = pair(48);
++  const auto a23 = wasm_i16x8_shuffle(p2, p3, 2, 5, 8, 12, 9, 6, 3, 7);
++  wasm_v128_store(out + 24,
++                  wasm_i16x8_shuffle(p1, a23, 7, 8, 9, 10, 11, 12, 13, 14));
++
++  // An intermediate diagonal can leave unused lanes. Place this gap
++  // *between* its two groups, or at the beginning for a suffix, so
++  // the final joins use contiguous lanes (PALIGNR on x86, EXT on ARM).
++  // In a12 and b56 lane 4 and lane 3 respectively are never selected.
++  const auto p4 = pair(4);
++  const auto a12 = wasm_i16x8_shuffle(p1, p2, 2, 5, 8, 12, 4, 9, 6, 3);
++  const auto a04 = wasm_i16x8_shuffle(p0, p4, 6, 3, 8, 7, 4, 5, 6, 7);
++  wasm_v128_store(out + 8,
++                  wasm_i16x8_shuffle(a12, a04, 8, 9, 10, 11, 0, 1, 2, 3));
++  const auto p5 = pair(20);
++  const auto a45 = wasm_i16x8_shuffle(p4, p5, 4, 1, 2, 5, 8, 5, 6, 7);
++  wasm_v128_store(out + 16,
++                  wasm_i16x8_shuffle(a12, a45, 5, 6, 7, 8, 9, 10, 11, 12));
++
++  const auto p6 = pair(36);
++  const auto b45 = wasm_i16x8_shuffle(p4, p5, 0, 12, 9, 6, 3, 7, 10, 13);
++  wasm_v128_store(out + 32,
++                  wasm_i16x8_shuffle(b45, p6, 1, 2, 3, 4, 5, 6, 7, 8));
++  const auto b56 = wasm_i16x8_shuffle(p5, p6, 12, 9, 6, 3, 3, 7, 10, 13);
++  const auto b23 = wasm_i16x8_shuffle(p2, p3, 0, 1, 2, 7, 10, 13, 14, 11);
++  wasm_v128_store(out + 40,
++                  wasm_i16x8_shuffle(b23, b56, 3, 4, 5, 6, 7, 8, 9, 10));
++  const auto p7 = pair(52);
++  const auto b37 = wasm_i16x8_shuffle(p3, p7, 8, 7, 12, 9, 4, 5, 6, 7);
++  wasm_v128_store(out + 48,
++                  wasm_i16x8_shuffle(b56, b37, 4, 5, 6, 7, 8, 9, 10, 11));
++  wasm_v128_store(out + 56,
++                  wasm_i16x8_shuffle(p6, p7, 6, 3, 7, 10, 13, 14, 11, 15));
++  // Center DC after normalizing, with exactly the original operation order.
++  out[0] = RoundWasmDC((coeff[0] * (1.f / 64) - 128.f) * tables.dc_q);
++  return true;  // Conservative on every fallback.
+ }
++#endif
+ 
+ JPEGLI_INLINE JPEGLI_MAYBE_UNUSED void TransformFromPixels(
+     const float* JPEGLI_RESTRICT pixels, size_t pixels_stride,
+diff --git a/lib/jpegli/destination_manager.cc b/lib/jpegli/destination_manager.cc
+index 422d030..6ebad26 100644
+--- a/lib/jpegli/destination_manager.cc
++++ b/lib/jpegli/destination_manager.cc
+@@ -68,10 +68,19 @@ struct MemoryDestinationManager {
+ 
+   static boolean empty_output_buffer(j_compress_ptr cinfo) {
+     auto* dest = reinterpret_cast<MemoryDestinationManager*>(cinfo->dest);
+-    uint8_t* next_buffer =
+-        reinterpret_cast<uint8_t*>(malloc(dest->buffer_size * 2));
+-    memcpy(next_buffer, dest->current_buffer, dest->buffer_size);
+-    if (dest->temp_buffer != nullptr) {
++    if (dest->buffer_size > SIZE_MAX / 2) {
++      JPEGLI_ERROR("Output size exceeds addressable memory.");
++    }
++    // A caller-owned buffer must remain intact. For an owned buffer,
++    // realloc can grow in place and leaves the old allocation valid on error.
++    const bool owned = dest->temp_buffer == dest->current_buffer;
++    uint8_t* next_buffer = static_cast<uint8_t*>(realloc(
++        owned ? dest->temp_buffer : nullptr, dest->buffer_size * 2));
++    if (!next_buffer) {
++      JPEGLI_ERROR("Out of memory growing JPEG output.");
++    }
++    if (!owned) {
++      memcpy(next_buffer, dest->current_buffer, dest->buffer_size);
+       free(dest->temp_buffer);
+     }
+     dest->temp_buffer = next_buffer;
+@@ -143,6 +152,9 @@ void jpegli_mem_dest(j_compress_ptr cinfo, unsigned char** outbuffer,
+   if (*outbuffer == nullptr || *outsize == 0) {
+     dest->temp_buffer =
+         reinterpret_cast<uint8_t*>(malloc(jpegli::kDestBufferSize));
++    if (!dest->temp_buffer) {
++      JPEGLI_ERROR("Out of memory allocating JPEG output.");
++    }
+     *outbuffer = dest->temp_buffer;
+     *outsize = jpegli::kDestBufferSize;
+   }
+diff --git a/lib/jpegli/encode.cc b/lib/jpegli/encode.cc
+index 5a5e320..f2fbd67 100644
+--- a/lib/jpegli/encode.cc
++++ b/lib/jpegli/encode.cc
+@@ -404,14 +404,55 @@ bool IsStreamingSupported(j_compress_ptr cinfo) {
+   return true;
+ }
+ 
++#if defined(JPEGLI_WASM_RGBA_ONLY) && defined(__wasm_simd128__) && !defined(__EMSCRIPTEN_PTHREADS__)
++bool CanPackChroma(j_compress_ptr cinfo) {
++  const auto* m = cinfo->master;
++  if (cinfo->num_scans != 13 || cinfo->script_space_size != 13 ||
++      cinfo->max_h_samp_factor != 1 || cinfo->max_v_samp_factor != 1 ||
++      cinfo->jpeg_color_space != JCS_YCbCr) return false;
++  const auto& dc = cinfo->scan_info[0];
++  if (dc.Ss || dc.Se || dc.Ah || dc.Al || dc.comps_in_scan != 3) return false;
++  constexpr int schedule[4][4] = {{1, 2, 0, 0}, {3, 63, 0, 2},
++                                  {3, 63, 2, 1}, {3, 63, 1, 0}};
++  for (int c = 0; c < 3; ++c) {
++    const auto& comp = cinfo->comp_info[c];
++    const auto& d = m->scan_token_info[0];
++    if (dc.component_index[c] != c || comp.h_samp_factor != 1 ||
++        comp.v_samp_factor != 1 || !comp.width_in_blocks ||
++        !comp.height_in_blocks || comp.width_in_blocks > 32767 ||
++        d.MCUs_per_row != comp.width_in_blocks ||
++        d.MCU_rows_in_scan != comp.height_in_blocks || d.restart_interval) {
++      return false;
++    }
++    for (int g = 0; g < 4; ++g) {
++      const int i = 1 + 3 * g + c;
++      const auto& s = cinfo->scan_info[i];
++      const auto& t = m->scan_token_info[i];
++      if (s.comps_in_scan != 1 || s.component_index[0] != c ||
++          s.Ss != schedule[g][0] || s.Se != schedule[g][1] ||
++          s.Ah != schedule[g][2] || s.Al != schedule[g][3] ||
++          t.MCUs_per_row != comp.width_in_blocks ||
++          t.MCU_rows_in_scan != comp.height_in_blocks || t.restart_interval) {
++        return false;
++      }
++    }
++  }
++  return true;
++}
++#endif
++
+ void AllocateBuffers(j_compress_ptr cinfo) {
+   jpeg_comp_master* m = cinfo->master;
++#if defined(JPEGLI_WASM_RGBA_ONLY) && defined(__wasm_simd128__)
++  for (auto& low : m->low_coeffs) low = {};
++#endif
+   memset(m->last_dc_coeff, 0, sizeof(m->last_dc_coeff));
+   if (!IsStreamingSupported(cinfo) || cinfo->optimize_coding) {
+     int ysize_blocks = DivCeil(cinfo->image_height, DCTSIZE);
+     int num_arrays = cinfo->num_scans * ysize_blocks;
+     m->token_arrays = Allocate<TokenArray>(cinfo, num_arrays, JPOOL_IMAGE);
+     m->cur_token_array = 0;
++    m->next_token = nullptr;
+     memset(m->token_arrays, 0, num_arrays * sizeof(TokenArray));
+     m->num_tokens = 0;
+     m->total_num_tokens = 0;
+@@ -425,8 +466,17 @@ void AllocateBuffers(j_compress_ptr cinfo) {
+   size_t xsize_full = total_iMCU_cols * iMCU_width;
+   size_t ysize_full = 3 * iMCU_height;
+   if (!cinfo->raw_data_in) {
++#if defined(JPEGLI_WASM_RGBA_ONLY)
++    // This build is exclusively for the 8-bit RGBA browser adapter.
++    JPEGLI_CHECK(cinfo->in_color_space == JCS_EXT_RGBA &&
++                 cinfo->jpeg_color_space == JCS_YCbCr &&
++                 m->data_type == JPEGLI_TYPE_UINT8 && m->psnr_target == 0 &&
++                 cinfo->input_components == 4 && cinfo->num_components == 3);
++    constexpr int num_all_components = 3;
++#else
+     int num_all_components =
+         std::max(cinfo->input_components, cinfo->num_components);
++#endif
+     for (int c = 0; c < num_all_components; ++c) {
+       m->input_buffer[c].Allocate(cinfo, ysize_full, xsize_full);
+     }
+@@ -453,16 +503,61 @@ void AllocateBuffers(j_compress_ptr cinfo) {
+   m->dct_buffer = Allocate<float>(cinfo, 2 * DCTSIZE2, JPOOL_IMAGE_ALIGNED);
+   m->block_tmp = Allocate<int32_t>(cinfo, DCTSIZE2 * 4, JPOOL_IMAGE_ALIGNED);
+   if (!IsStreamingSupported(cinfo)) {
+-    m->coeff_buffers =
+-        Allocate<jvirt_barray_ptr>(cinfo, cinfo->num_components, JPOOL_IMAGE);
+-    for (int c = 0; c < cinfo->num_components; ++c) {
+-      jpeg_component_info* comp = &cinfo->comp_info[c];
+-      const size_t xsize_blocks = comp->width_in_blocks;
+-      const size_t ysize_blocks = comp->height_in_blocks;
+-      m->coeff_buffers[c] = (*cinfo->mem->request_virt_barray)(
+-          reinterpret_cast<j_common_ptr>(cinfo), JPOOL_IMAGE,
+-          /*pre_zero=*/FALSE, xsize_blocks, ysize_blocks, comp->v_samp_factor);
++    const bool subsampled = cinfo->max_h_samp_factor != 1 ||
++                            cinfo->max_v_samp_factor != 1;
++    const auto allocate_blocks = [&]() {
++      m->coeff_buffers =
++          Allocate<jvirt_barray_ptr>(cinfo, cinfo->num_components, JPOOL_IMAGE);
++      for (int c = 0; c < cinfo->num_components; ++c) {
++#if defined(JPEGLI_WASM_RGBA_ONLY) && defined(__wasm_simd128__) && !defined(__EMSCRIPTEN_PTHREADS__)
++        if (m->low_coeffs[c].packed) {
++          m->coeff_buffers[c] = nullptr;
++          continue;
++        }
++#endif
++        jpeg_component_info* comp = &cinfo->comp_info[c];
++        const size_t xsize_blocks = comp->width_in_blocks;
++        const size_t ysize_blocks = comp->height_in_blocks;
++        m->coeff_buffers[c] = (*cinfo->mem->request_virt_barray)(
++            reinterpret_cast<j_common_ptr>(cinfo), JPOOL_IMAGE,
++            /*pre_zero=*/FALSE, xsize_blocks, ysize_blocks, comp->v_samp_factor);
++      }
++    };
++    if (subsampled) allocate_blocks();
++#if defined(JPEGLI_WASM_RGBA_ONLY) && defined(__wasm_simd128__) && \
++    !defined(__EMSCRIPTEN_PTHREADS__)
++    // The direct path already holds the final quantized coefficients.
++    // Skip tiny frames and cap the optional copy at 4 MiB per image.
++    if (cinfo->global_state == kEncHeader && cinfo->progressive_mode &&
++        m->progressive_level == 2 && m->psnr_target == 0 &&
++        cinfo->num_components == 3 && !cinfo->raw_data_in &&
++        cinfo->scan_info && cinfo->scan_info == cinfo->script_space &&
++        !cinfo->restart_interval && !cinfo->restart_in_rows) {
++      uint64_t cells[3];
++      for (int c = 0; c < 3; ++c) {
++        const auto& comp = cinfo->comp_info[c];
++        cells[c] = uint64_t(comp.width_in_blocks) * comp.height_in_blocks;
++      }
++      const uint64_t total = cells[0] + cells[1] + cells[2];
++      if (cells[0] >= 4096 && total <= (4u << 20) / (3 * sizeof(coeff_t))) {
++        const bool pack = CanPackChroma(cinfo);
++        auto* base = Allocate<coeff_t>(cinfo, size_t(total) * 3, JPOOL_IMAGE);
++        for (int c = 0; c < 3; ++c) {
++          const size_t n = size_t(cells[c]);
++          auto& low = m->low_coeffs[c];
++          low.dc = base;
++          if (pack && c != 0) {
++            low.packed = Allocate<PackedChroma>(cinfo, 1, JPOOL_IMAGE);
++            *low.packed = {};
++            low.packed->starts = Allocate<JBLOCKROW>(
++                cinfo, cinfo->comp_info[c].height_in_blocks, JPOOL_IMAGE);
++          }
++          base += 3 * n;
++        }
++      }
+     }
++#endif
++    if (!subsampled) allocate_blocks();
+   }
+   if (m->use_adaptive_quantization) {
+     int y_channel = cinfo->jpeg_color_space == JCS_RGB ? 1 : 0;
+@@ -515,11 +610,16 @@ void InitCompress(j_compress_ptr cinfo, boolean write_all_tables) {
+   InitProgressMonitor(cinfo);
+   AllocateBuffers(cinfo);
+   if (cinfo->global_state != kEncWriteCoeffs) {
++#if defined(JPEGLI_WASM_RGBA_ONLY)
++    JPEGLI_CHECK(!cinfo->raw_data_in);
++    ChooseDownsampleMethods(cinfo);
++#else
+     ChooseInputMethod(cinfo);
+     if (!cinfo->raw_data_in) {
+       ChooseColorTransform(cinfo);
+       ChooseDownsampleMethods(cinfo);
+     }
++#endif
+     QuantPass pass = m->psnr_target > 0 ? QuantPass::SEARCH_FIRST_PASS
+                                         : QuantPass::NO_SEARCH;
+     InitQuantizer(cinfo, pass);
+@@ -556,6 +656,14 @@ void ProgressMonitorInputPass(j_compress_ptr cinfo) {
+ void ReadInputRow(j_compress_ptr cinfo, const uint8_t* scanline,
+                   float* row[kMaxComponents]) {
+   jpeg_comp_master* m = cinfo->master;
++#if defined(JPEGLI_WASM_RGBA_ONLY)
++  JPEGLI_CHECK(scanline != nullptr);
++  for (int c = 0; c < 3; ++c) {
++    row[c] = m->input_buffer[c].Row(m->next_input_row);
++  }
++  ++m->next_input_row;
++  ReadRGBA8AsYCbCr(scanline, cinfo->image_width, row);
++#else
+   int num_all_components =
+       std::max(cinfo->input_components, cinfo->num_components);
+   for (int c = 0; c < num_all_components; ++c) {
+@@ -569,6 +677,7 @@ void ReadInputRow(j_compress_ptr cinfo, const uint8_t* scanline,
+     return;
+   }
+   (*m->input_method)(scanline, cinfo->image_width, row);
++#endif
+ }
+ 
+ void PadInputBuffer(j_compress_ptr cinfo, float* row[kMaxComponents]) {
+@@ -1152,7 +1261,9 @@ JDIMENSION jpegli_write_scanlines(j_compress_ptr cinfo, JSAMPARRAY scanlines,
+   float* rows[jpegli::kMaxComponents];
+   for (size_t i = input_lag; i < num_lines; ++i) {
+     jpegli::ReadInputRow(cinfo, scanlines[i], rows);
++#if !defined(JPEGLI_WASM_RGBA_ONLY)
+     (*m->color_transform)(rows, cinfo->image_width);
++#endif
+     jpegli::PadInputBuffer(cinfo, rows);
+     jpegli::ProcessiMCURows(cinfo);
+     if (!jpegli::EmptyBitWriterBuffer(&m->bw)) {
+diff --git a/lib/jpegli/encode_internal.h b/lib/jpegli/encode_internal.h
+index f5811fa..f8d7fd0 100644
+--- a/lib/jpegli/encode_internal.h
++++ b/lib/jpegli/encode_internal.h
+@@ -25,6 +25,28 @@ constexpr int kDefaultProgressiveLevel = 0;
+ 
+ typedef int16_t coeff_t;
+ 
++#if defined(JPEGLI_WASM_RGBA_ONLY) && defined(__wasm_simd128__)
++// Allocated only for the two packed 4:4:4 chroma components.
++struct PackedChroma {
++  JBLOCKARRAY starts;
++  JBLOCKROW current;
++  size_t remaining;
++};
++
++// Keep the same three words as the dense path. AC1 and AC2 are interleaved
++// immediately after width * height DCs, so no separate AC pointer is needed.
++struct LowCoefficients {
++  coeff_t* dc;
++  PackedChroma* packed;
++  size_t rows;
++
++  coeff_t* AcRow(size_t y, const jpeg_component_info& comp) const {
++    return dc + (comp.height_in_blocks + 2 * y) * comp.width_in_blocks;
++  }
++};
++static_assert(sizeof(LowCoefficients) == 3 * sizeof(size_t), "plane stride");
++#endif
++
+ struct HuffmanCodeTable {
+   int depth[256];
+   int code[256];
+@@ -138,6 +160,9 @@ struct jpeg_comp_master {
+   float psnr_tolerance;
+   float min_distance;
+   float max_distance;
++#if defined(JPEGLI_WASM_RGBA_ONLY) && defined(__wasm_simd128__)
++  jpegli::LowCoefficients low_coeffs[jpegli::kMaxComponents];
++#endif
+ };
+ 
+ #endif  // JPEGLI_LIB_JPEGLI_ENCODE_INTERNAL_H_
+diff --git a/lib/jpegli/encode_streaming.cc b/lib/jpegli/encode_streaming.cc
+index b018688..f907703 100644
+--- a/lib/jpegli/encode_streaming.cc
++++ b/lib/jpegli/encode_streaming.cc
+@@ -18,6 +18,7 @@
+ #include "lib/jpegli/common_internal.h"
+ #include "lib/jpegli/encode_internal.h"
+ #include "lib/jpegli/entropy_coding.h"
++#include "lib/jpegli/error.h"
+ #include "lib/jpegli/memory_manager.h"
+ 
+ #undef HWY_TARGET_INCLUDE
+@@ -108,7 +109,37 @@ void ZigZagShuffle(int32_t* JPEGLI_RESTRICT block) {
+ }
+ }  // namespace
+ 
+-template <int kMode>
++#if HWY_TARGET == HWY_WASM && defined(JCS_ALPHA_EXTENSIONS)
++// For fixed Huffman tables the sequential encoder can write the sparse
++// zigzag block immediately. No temporary symbol, bit or index arrays.
++void WriteWasmZigZag(const int16_t* block, int dc, const HuffmanCodeTable* dc_code,
++                     const HuffmanCodeTable* ac_code, JpegBitWriter* bw) {
++  const int diff = static_cast<int>(block[0]) - dc;
++  const int cat = 32 - Num0BitsAboveMS1Bit(static_cast<uint32_t>(__builtin_abs(diff)));
++  const uint32_t extra = (diff + (diff >> 31)) & ((1u << cat) - 1);
++  WriteBits(bw, dc_code->depth[cat], dc_code->code[cat] | extra);
++  uint64_t mask = AcMask<false>(block, 1, 63, 0, nullptr);
++  int pos = 1;
++  while (mask) {
++    const int k = __builtin_ctzll(mask);
++    mask &= mask - 1;
++    int run = k - pos;
++    pos = k + 1;
++    while (run >= 16) {
++      WriteBits(bw, ac_code->depth[0xf0], ac_code->code[0xf0]);
++      run -= 16;
++    }
++    const int val = block[k];
++    const int bits = 32 - __builtin_clz(static_cast<uint32_t>(__builtin_abs(val)));
++    const uint32_t payload = (val + (val >> 31)) & ((1u << bits) - 1);
++    const int symbol = (run << 4) + bits;
++    WriteBits(bw, ac_code->depth[symbol], ac_code->code[symbol] | payload);
++  }
++  if (pos < 64) WriteBits(bw, ac_code->depth[0], ac_code->code[0]);
++}
++#endif
++
++template <int kMode, bool kPacked = false>
+ void ProcessiMCURow(j_compress_ptr cinfo) {
+   jpeg_comp_master* m = cinfo->master;
+   JpegBitWriter* bw = &m->bw;
+@@ -127,6 +158,23 @@ void ProcessiMCURow(j_compress_ptr cinfo) {
+       int by0 = mcu_y * comp->v_samp_factor;
+       int block_rows_left = comp->height_in_blocks - by0;
+       int max_block_rows = std::min(comp->v_samp_factor, block_rows_left);
++#if defined(JPEGLI_WASM_RGBA_ONLY) && defined(__wasm_simd128__) && !defined(__EMSCRIPTEN_PTHREADS__)
++      if (kPacked && c != 0) {
++        auto& plane = *m->low_coeffs[c].packed;
++        // Reserve one full row before the first write. Each dense block
++        // consumes one entry. A sparse row uses one extra end marker.
++        const size_t width = comp->width_in_blocks;
++        JPEGLI_CHECK(max_block_rows == 1 && m->low_coeffs[c].rows == size_t(by0));
++        if (plane.remaining < width) {
++          const size_t left = comp->height_in_blocks - size_t(by0);
++          plane.remaining = width * std::min<size_t>(8, left);
++          plane.current = Allocate<JBLOCK>(cinfo, plane.remaining, JPOOL_IMAGE);
++        }
++        blocks[c] = plane.starts + by0;
++        blocks[c][0] = plane.current;
++        continue;
++      }
++#endif
+       blocks[c] = (*cinfo->mem->access_virt_barray)(
+           reinterpret_cast<j_common_ptr>(cinfo), m->coeff_buffers[c], by0,
+           max_block_rows, true);
+@@ -160,6 +208,136 @@ void ProcessiMCURow(j_compress_ptr cinfo) {
+   HuffmanCodeTable* dc_code = nullptr;
+   HuffmanCodeTable* ac_code = nullptr;
+   const size_t qf_stride = m->quant_field.stride();
++#if HWY_TARGET == HWY_WASM && defined(JCS_ALPHA_EXTENSIONS)
++#if defined(JPEGLI_WASM_RGBA_ONLY)
++  // AllocateBuffers validated the adapter's one supported input path.
++  constexpr bool direct_zigzag = true;
++#else
++  const bool direct_zigzag = cinfo->in_color_space == JCS_EXT_RGBA &&
++                             cinfo->jpeg_color_space == JCS_YCbCr &&
++                             m->data_type == JPEGLI_TYPE_UINT8 &&
++                             !cinfo->raw_data_in && m->psnr_target == 0;
++#endif
++  WasmDctTables tables[kMaxComponents];
++  if (direct_zigzag) {
++    for (int c = 0; c < cinfo->num_components; ++c) {
++      Transpose8x8Block(m->quant_mul[c], tables[c].q);
++      tables[c].dc_q = tables[c].q[0];
++      // Fold both exact 1/8 scales into q. In the second pass compare
++      // the previous normalized path with the new path (8x larger).
++      // A float add/sub yielding a subnormal is exact, so any first
++      // discrepancy can only be a product underflow: both magnitudes
++      // are then < 2^-122. At most four sums and three products remain.
++      // A sum can propagate this difference only when its other operand
++      // is at most 2^26 times larger (otherwise both sums round to it).
++      // Thus even allowing 2^27 per sum and 4 per product, the result
++      // is below 2^-8. Both quantizers have q <= 1 after scaling, so
++      // both round to zero. DC uses sums only and is scaled separately.
++      for (int k = 0; k < 64; k += 4) {
++        float* q = tables[c].q + k;
++        wasm_v128_store(q, wasm_f32x4_mul(wasm_v128_load(q),
++                                          wasm_f32x4_splat(1.f / 64)));
++      }
++      Transpose8x8Block(m->zero_bias_mul[c], tables[c].bias_mul);
++      tables[c].ac_offset = m->zero_bias_offset[c][1];
++#if defined(JPEGLI_WASM_RGBA_ONLY) && !defined(__EMSCRIPTEN_PTHREADS__)
++      if (c != 0 && kMode == kStreamingModeCoefficients) {
++        // One maximum q and minimum bias per vertical frequency 4..7.
++        auto q = wasm_v128_load(tables[c].q + 4);
++        auto b = wasm_v128_load(tables[c].bias_mul + 4);
++        for (int k = 12; k < 64; k += 8) {
++          q = wasm_f32x4_pmax(q, wasm_v128_load(tables[c].q + k));
++          b = wasm_f32x4_pmin(b, wasm_v128_load(tables[c].bias_mul + k));
++        }
++        tables[c].high_bias = b;
++        tables[c].high_factor =
++            wasm_f32x4_mul(wasm_f32x4_splat(9.f), wasm_f32x4_mul(q, q));
++      }
++#endif
++    }
++  }
++#if defined(JPEGLI_WASM_RGBA_ONLY)
++  // Progressive encoding stores a complete frame before any prediction
++  // or entropy coding. The transform never consumes another block's DC.
++  // Traverse each component row contiguously, retaining its table, stride
++  // and quantization row across the inner loop. The two streaming paths
++  // below must continue to follow MCU order.
++  if (kMode == kStreamingModeCoefficients) {
++    for (int c = 0; c < cinfo->num_components; ++c) {
++      const auto& comp = cinfo->comp_info[c];
++      const size_t stride = m->raw_data[c]->stride();
++      const size_t step = m->h_factor[c];
++      const size_t width = comp.width_in_blocks;
++      const size_t rows = std::min<size_t>(comp.v_samp_factor,
++          comp.height_in_blocks - mcu_y * comp.v_samp_factor);
++      for (size_t iy = 0; iy < rows; ++iy) {
++        const float* src = imcu_start[c] + iy * DCTSIZE * stride;
++        const float* aq = adaptive_quant ? qf + iy * qf_stride : nullptr;
++        JBLOCKROW dest = blocks[c][iy];
++#if defined(__wasm_simd128__) && !defined(__EMSCRIPTEN_PTHREADS__)
++        if (kPacked && c != 0) {
++          const size_t row_index = mcu_y * comp.v_samp_factor + iy;
++          auto& low = m->low_coeffs[c];
++          auto& plane = *low.packed;
++          JPEGLI_CHECK(low.rows == row_index);
++          auto* dc = low.dc + row_index * width;
++          auto* ac = low.AcRow(row_index, comp);
++          size_t written = 0;
++          for (size_t bx = 0; bx < width; ++bx) {
++            auto* block = dest[written];
++            const bool used = ComputeWasmZigZagBlock<true, true>(
++                src + bx * DCTSIZE, stride, tables[c],
++                aq ? aq[bx * step] : 0.0f, block);
++            dc[bx] = block[0];
++            memcpy(ac + 2 * bx, block + 1, 2 * sizeof(coeff_t));
++            // Every later scan over these records starts at Zigzag 3.
++            // DC prediction reads the separate dense planes instead.
++            block[0] = static_cast<coeff_t>(bx);
++            written += used;
++          }
++          if (written < width) {
++            dest[written++][0] = static_cast<coeff_t>(width);
++          }
++          plane.current += written;
++          plane.remaining -= written;
++          ++low.rows;
++          last_dc_coeff[c] = dc[width - 1];
++          continue;
++        }
++#endif
++        for (size_t bx = 0; bx < width; ++bx) {
++#if !defined(__EMSCRIPTEN_PTHREADS__)
++          if (c != 0) {
++            ComputeWasmZigZagBlock<true>(src + bx * DCTSIZE, stride, tables[c],
++                                         aq ? aq[bx * step] : 0.0f, dest[bx]);
++            continue;
++          }
++#endif
++          ComputeWasmZigZagBlock(src + bx * DCTSIZE, stride, tables[c],
++                                 aq ? aq[bx * step] : 0.0f, dest[bx]);
++        }
++#if defined(__wasm_simd128__)
++        // Collect from the just-written row, including the uniform-block
++        // early return and the final rounded DC store. Keep the DCT unchanged.
++        auto& low = m->low_coeffs[c];
++        const size_t y = mcu_y * comp.v_samp_factor + iy;
++        if (low.dc && low.rows == y) {
++          auto* dc = low.dc + y * width;
++          auto* ac = low.AcRow(y, comp);
++          for (size_t bx = 0; bx < width; ++bx) {
++            dc[bx] = dest[bx][0];
++            memcpy(ac + 2 * bx, dest[bx] + 1, 2 * sizeof(coeff_t));
++          }
++          ++low.rows;
++        }
++#endif
++        if (width) last_dc_coeff[c] = dest[width - 1][0];
++      }
++    }
++    return;
++  }
++#endif
++#endif
+   for (int mcu_x = 0; mcu_x < xsize_mcus; ++mcu_x) {
+     for (int c = 0; c < cinfo->num_components; ++c) {
+       jpeg_component_info* comp = &cinfo->comp_info[c];
+@@ -191,6 +369,23 @@ void ProcessiMCURow(j_compress_ptr cinfo) {
+             aq_strength = qf[iy * qf_stride + bx * h_factor];
+           }
+           const float* pixels = imcu_start[c] + (iy * stride + bx) * DCTSIZE;
++#if HWY_TARGET == HWY_WASM && defined(JCS_ALPHA_EXTENSIONS)
++          if (direct_zigzag) {
++            HWY_ALIGN int16_t tmp[64];
++            int16_t* dest = kMode == kStreamingModeCoefficients
++                                ? &blocks[c][iy][bx][0]
++                                : tmp;
++            ComputeWasmZigZagBlock(pixels, stride, tables[c], aq_strength, dest);
++            if (kMode == kStreamingModeTokens) {
++              ComputeTokensForBlock<int16_t, true>(dest, last_dc_coeff[c], c,
++                                                    c + 4, &m->next_token);
++            } else if (kMode == kStreamingModeBits) {
++              WriteWasmZigZag(dest, last_dc_coeff[c], dc_code, ac_code, bw);
++            }
++            last_dc_coeff[c] = dest[0];
++            continue;
++          }
++#endif
+           ComputeCoefficientBlock(pixels, stride, qmc, last_dc_coeff[c],
+                                   aq_strength, zero_bias_offset, zero_bias_mul,
+                                   m->dct_buffer, block);
+@@ -226,7 +421,32 @@ void ProcessiMCURow(j_compress_ptr cinfo) {
+   }
+ }
+ 
++#if HWY_TARGET == HWY_WASM && defined(JCS_ALPHA_EXTENSIONS) && \
++    defined(JPEGLI_WASM_RGBA_ONLY) && defined(__wasm_simd128__) && \
++    !defined(__EMSCRIPTEN_PTHREADS__)
++// Keep the indexed row producer out of the dense iMCU function. The mode
++// is fixed by AllocateBuffers for the whole frame, including the last row.
++JPEGLI_NOINLINE void ComputePackedCoefficientsForiMCURow(j_compress_ptr cinfo) {
++  ProcessiMCURow<kStreamingModeCoefficients, true>(cinfo);
++}
++#endif
++
+ void ComputeCoefficientsForiMCURow(j_compress_ptr cinfo) {
++#if HWY_TARGET == HWY_WASM && defined(JCS_ALPHA_EXTENSIONS) && \
++    defined(JPEGLI_WASM_RGBA_ONLY) && defined(__wasm_simd128__) && \
++    !defined(__EMSCRIPTEN_PTHREADS__)
++  if (cinfo->master->low_coeffs[1].packed) {
++    JPEGLI_CHECK(cinfo->num_components == 3 &&
++                 !cinfo->master->low_coeffs[0].packed &&
++                 cinfo->master->low_coeffs[2].packed);
++    ComputePackedCoefficientsForiMCURow(cinfo);
++    return;
++  }
++#elif defined(JPEGLI_WASM_RGBA_ONLY) && defined(__wasm_simd128__) && \
++    !defined(__EMSCRIPTEN_PTHREADS__)
++  // The packed representation requires the Wasm SIMD DCT producer.
++  JPEGLI_CHECK(!cinfo->master->low_coeffs[1].packed);
++#endif
+   ProcessiMCURow<kStreamingModeCoefficients>(cinfo);
+ }
+ 
+diff --git a/lib/jpegli/entropy_coding-inl.h b/lib/jpegli/entropy_coding-inl.h
+index ce383f9..8d45931 100644
+--- a/lib/jpegli/entropy_coding-inl.h
++++ b/lib/jpegli/entropy_coding-inl.h
+@@ -11,6 +11,79 @@
+ #include "lib/jpegli/common_internal.h"
+ #include "lib/jpegli/encode_internal.h"
+ 
++#if defined(__wasm_simd128__) && !defined(JPEGLI_WASM_AC_MASK_DEFINED)
++#define JPEGLI_WASM_AC_MASK_DEFINED
++#include <wasm_simd128.h>
++
++#include "lib/base/bits.h"
++#include "lib/base/compiler_specific.h"
++
++namespace jpegli {
++namespace {
++
++// A bit represents a *zigzag index*, not a coefficient value. Saturation to
++// signed bytes preserves all comparisons against thresholds 0..63. The
++// original full-precision coefficient is used when emitting each token.
++template <bool kCountFuture>
++JPEGLI_INLINE uint64_t AcMask(const coeff_t* block, int first, int last, int al,
++                              int* future) {
++  if (last - first < 8 || al > 6) {
++    uint64_t mask = 0;
++    for (int k = first; k <= last; ++k) {
++      const unsigned mag = __builtin_abs(static_cast<int>(block[k]));
++      const bool active = (mag >> al) != 0;
++      mask |= static_cast<uint64_t>(active) << k;
++      if (kCountFuture) *future += (mag != 0 && !active);
++    }
++    return mask;
++  }
++  const v128_t threshold = wasm_i8x16_splat((1 << al) - 1);
++  uint64_t mask = 0;
++  uint64_t nonzero = 0;
++#pragma clang loop unroll(full)
++  for (int k = 0; k < 64; k += 16) {
++    const v128_t a = wasm_v128_load(block + k);
++    const v128_t b = wasm_v128_load(block + k + 8);
++    const v128_t mag = wasm_i8x16_narrow_i16x8(wasm_i16x8_abs(a),
++                                               wasm_i16x8_abs(b));
++    const uint64_t active = wasm_i8x16_bitmask(wasm_i8x16_gt(mag, threshold));
++    mask |= active << k;
++    if (kCountFuture) {
++      const uint64_t nz =
++          wasm_i8x16_bitmask(wasm_i8x16_ne(mag, wasm_i8x16_splat(0)));
++      nonzero |= nz << k;
++    }
++  }
++  const uint64_t band = (~uint64_t{0} << first) & (~uint64_t{0} >> (63 - last));
++  if (kCountFuture) *future += __builtin_popcountll((nonzero ^ mask) & band);
++  return mask & band;
++}
++
++// Runs are distances between successive set bits. Enumerating just these
++// positions avoids branches for every zero in a mostly empty block.
++JPEGLI_INLINE void EmitAcTokens(const coeff_t* block, uint64_t active, int first,
++                               int al, int context, Token*& next) {
++  while (active) {
++    const int k = Num0BitsBelowLS1Bit_Nonzero(active);
++    active &= active - 1;
++    int run = k - first;
++    first = k + 1;
++    while (run >= 16) {
++      *next++ = Token(context, 0xf0, 0);
++      run -= 16;
++    }
++    const int value = block[k];
++    const unsigned mag = static_cast<unsigned>(__builtin_abs(value)) >> al;
++    const int nbits = 32 - __builtin_clz(mag);
++    const unsigned bits = (mag ^ (value >> 31)) & ((1u << nbits) - 1);
++    *next++ = Token(context, (run << 4) + nbits, bits);
++  }
++}
++
++}  // namespace
++}  // namespace jpegli
++#endif
++
+ #if defined(JPEGLI_LIB_JPEGLI_ENTROPY_CODING_INL_H_) == \
+     defined(HWY_TARGET_TOGGLE)
+ #ifdef JPEGLI_LIB_JPEGLI_ENTROPY_CODING_INL_H_
+@@ -180,6 +253,16 @@ void ComputeTokensForBlock(const T* block, int last_dc, int dc_ctx, int ac_ctx,
+     int dc_mask = (1 << dc_nbits) - 1;
+     *next_token++ = Token(dc_ctx, dc_nbits, temp2 & dc_mask);
+   }
++#if defined(__wasm_simd128__)
++  if (zig_zag_order && sizeof(T) == sizeof(coeff_t)) {
++    const auto* zigzag = reinterpret_cast<const coeff_t*>(block);
++    const uint64_t ac = AcMask<false>(zigzag, 1, 63, 0, nullptr);
++    EmitAcTokens(zigzag, ac, 1, 0, ac_ctx, next_token);
++    if (!(ac >> 63)) *next_token++ = Token(ac_ctx, 0, 0);
++    *tokens_ptr = next_token;
++    return;
++  }
++#endif
+   int num_nonzeros = NumNonZero8x8ExceptDC(block);
+   for (int k = 1; k < 64; ++k) {
+     if (num_nonzeros == 0) {
+diff --git a/lib/jpegli/entropy_coding.cc b/lib/jpegli/entropy_coding.cc
+index d1aa812..1b9f705 100644
+--- a/lib/jpegli/entropy_coding.cc
++++ b/lib/jpegli/entropy_coding.cc
+@@ -92,6 +92,17 @@ void TokenizeProgressiveDC(const coeff_t* coeffs, int context, int Al,
+   *(*next_token)++ = Token(context, nbits, bits);
+ }
+ 
++#if defined(__wasm_simd128__)
++// The Wasm clz instruction also handles zero, which maps to category 0.
++JPEGLI_INLINE Token MagnitudeToken(int context, int value, int run_symbol) {
++  const auto mag = static_cast<uint32_t>(__builtin_abs(value));
++  const int nbits = 32 - Num0BitsAboveMS1Bit(mag);
++  const int bits = (value + (value >> 31)) & ((1u << nbits) - 1);
++  return Token(context, run_symbol + nbits, bits);
++}
++#endif
++
++template <bool kIndexed = false>
+ void TokenizeACProgressiveScan(j_compress_ptr cinfo, int scan_index,
+                                int context, ScanTokenInfo* sti) {
+   jpeg_comp_master* m = cinfo->master;
+@@ -112,14 +123,19 @@ void TokenizeACProgressiveScan(j_compress_ptr cinfo, int scan_index,
+   TokenArray* ta = &m->token_arrays[m->cur_token_array];
+   sti->token_offset = m->total_num_tokens + ta->num_tokens;
+   sti->restarts = Allocate<size_t>(cinfo, num_restarts, JPOOL_IMAGE);
++  Token* next_token = m->next_token;
+   const auto emit_eob_run = [&]() {
+     int nbits = jpegli::FloorLog2Nonzero<uint32_t>(eob_run);
+     int symbol = nbits << 4u;
+-    *m->next_token++ = Token(context, symbol, eob_run & ((1 << nbits) - 1));
++    *next_token++ = Token(context, symbol, eob_run & ((1 << nbits) - 1));
+     eob_run = 0;
+   };
+   for (JDIMENSION by = 0; by < comp->height_in_blocks; ++by) {
+-    JBLOCKARRAY blocks = (*cinfo->mem->access_virt_barray)(
++    JBLOCKARRAY blocks =
++#if defined(JPEGLI_WASM_RGBA_ONLY) && defined(__wasm_simd128__) && !defined(__EMSCRIPTEN_PTHREADS__)
++        kIndexed ? m->low_coeffs[comp_idx].packed->starts + by :
++#endif
++        (*cinfo->mem->access_virt_barray)(
+         reinterpret_cast<j_common_ptr>(cinfo), m->coeff_buffers[comp_idx], by,
+         1, FALSE);
+     // Each coefficient can appear in at most one token, but we have to reserve
+@@ -136,16 +152,82 @@ void TokenizeACProgressiveScan(j_compress_ptr cinfo, int scan_index,
+           EstimateNumTokens(cinfo, by, comp->height_in_blocks,
+                             m->total_num_tokens, max_tokens_per_row);
+       ta->tokens = Allocate<Token>(cinfo, m->num_tokens, JPOOL_IMAGE);
+-      m->next_token = ta->tokens;
++      next_token = ta->tokens;
+     }
++#if defined(__wasm_simd128__)
++    // The level-2 scan script sends just positions 1 and 2 in this scan.
++    // Emit both candidates into the reserved row, advancing only for a
++    // nonzero coefficient. A pending EOB must precede either candidate.
++    if (Ss == 1 && Se == 2 && Al == 0 && restart_interval == 0) {
++      size_t n = 0;
++      const auto emit_low = [&](int a, int b) {
++        if ((a | b) != 0) {
++          if (eob_run) emit_eob_run();
++          *next_token = MagnitudeToken(context, a, 0);
++          next_token += (a != 0);
++          *next_token = MagnitudeToken(context, b, (a == 0) << 4);
++          next_token += (b != 0);
++          n += (a != 0) + (b != 0);
++        }
++        eob_run += (b == 0);
++        if (eob_run == 0x7FFF) emit_eob_run();
++      };
++#if defined(JPEGLI_WASM_RGBA_ONLY)
++      const auto& low = m->low_coeffs[comp_idx];
++      if (low.dc && low.rows == comp->height_in_blocks) {
++        const auto* ac = low.AcRow(by, *comp);
++        for (JDIMENSION x = 0; x < comp->width_in_blocks; ++x) {
++          emit_low(ac[2 * x], ac[2 * x + 1]);
++        }
++      } else
++#endif
++      {
++        const JBLOCKROW row = blocks[0];
++        for (JDIMENSION x = 0; x < comp->width_in_blocks; ++x) {
++          emit_low(row[x][1], row[x][2]);
++        }
++      }
++      sti->num_nonzeros += n;
++      ta->num_tokens = next_token - ta->tokens;
++      continue;
++    }
++#endif
++    size_t cursor = 0;
+     for (JDIMENSION bx = 0; bx < comp->width_in_blocks; ++bx) {
++      if (kIndexed) {
++        // The final occupied entry is either the last block or a
++        // width sentinel. A full row does not need a sentinel.
++        const JDIMENSION next = blocks[0][cursor][0];
++        if (bx < next) {
++          size_t left = next - bx;
++          while (left) {
++            const int take = static_cast<int>(
++                std::min(left, static_cast<size_t>(0x7fff - eob_run)));
++            eob_run += take;
++            if (eob_run == 0x7fff) emit_eob_run();
++            left -= take;
++          }
++          bx = next;
++          if (bx == comp->width_in_blocks) break;
++        }
++      }
+       if (restart_interval > 0 && restarts_to_go == 0) {
+         if (eob_run > 0) emit_eob_run();
+-        ta->num_tokens = m->next_token - ta->tokens;
++        ta->num_tokens = next_token - ta->tokens;
+         sti->restarts[restart_idx++] = m->total_num_tokens + ta->num_tokens;
+         restarts_to_go = restart_interval;
+       }
+-      const coeff_t* block = &blocks[0][bx][0];
++      const coeff_t* block = &blocks[0][kIndexed ? cursor++ : bx][0];
++#if defined(__wasm_simd128__)
++      int num_future_nzeros = 0;
++      const uint64_t ac = AcMask<true>(block, Ss, Se, Al, &num_future_nzeros);
++      const int num_nzeros = __builtin_popcountll(ac);
++      if (ac) {
++        if (eob_run > 0) emit_eob_run();
++        EmitAcTokens(block, ac, Ss, Al, context, next_token);
++      }
++      const int r = (ac >> Se) == 0;
++#else
+       coeff_t temp2;
+       coeff_t temp;
+       int r = 0;
+@@ -172,15 +254,16 @@ void TokenizeACProgressiveScan(j_compress_ptr cinfo, int scan_index,
+         }
+         if (eob_run > 0) emit_eob_run();
+         while (r > 15) {
+-          *m->next_token++ = Token(context, 0xf0, 0);
++          *next_token++ = Token(context, 0xf0, 0);
+           r -= 16;
+         }
+         int nbits = jpegli::FloorLog2Nonzero<uint32_t>(temp) + 1;
+         int symbol = (r << 4u) + nbits;
+-        *m->next_token++ = Token(context, symbol, temp2 & ((1 << nbits) - 1));
++        *next_token++ = Token(context, symbol, temp2 & ((1 << nbits) - 1));
+         ++num_nzeros;
+         r = 0;
+       }
++#endif
+       if (r > 0) {
+         ++eob_run;
+         if (eob_run == 0x7FFF) emit_eob_run();
+@@ -189,16 +272,18 @@ void TokenizeACProgressiveScan(j_compress_ptr cinfo, int scan_index,
+       sti->num_future_nonzeros += num_future_nzeros;
+       --restarts_to_go;
+     }
+-    ta->num_tokens = m->next_token - ta->tokens;
++    ta->num_tokens = next_token - ta->tokens;
+   }
+   if (eob_run > 0) {
+     emit_eob_run();
+     ++ta->num_tokens;
+   }
++  m->next_token = next_token;
+   sti->num_tokens = m->total_num_tokens + ta->num_tokens - sti->token_offset;
+   sti->restarts[restart_idx++] = m->total_num_tokens + ta->num_tokens;
+ }
+ 
++template <bool kIndexed = false>
+ void TokenizeACRefinementScan(j_compress_ptr cinfo, int scan_index,
+                               ScanTokenInfo* sti) {
+   jpeg_comp_master* m = cinfo->master;
+@@ -227,21 +312,112 @@ void TokenizeACRefinementScan(j_compress_ptr cinfo, int scan_index,
+   uint16_t* next_eobrun = sti->eobruns;
+   size_t restart_idx = 0;
+   for (JDIMENSION by = 0; by < comp->height_in_blocks; ++by) {
+-    JBLOCKARRAY blocks = (*cinfo->mem->access_virt_barray)(
++    JBLOCKARRAY blocks =
++#if defined(JPEGLI_WASM_RGBA_ONLY) && defined(__wasm_simd128__) && !defined(__EMSCRIPTEN_PTHREADS__)
++        kIndexed ? m->low_coeffs[comp_idx].packed->starts + by :
++#endif
++        (*cinfo->mem->access_virt_barray)(
+         reinterpret_cast<j_common_ptr>(cinfo), m->coeff_buffers[comp_idx], by,
+         1, FALSE);
++    size_t cursor = 0;
+     for (JDIMENSION bx = 0; bx < comp->width_in_blocks; ++bx) {
++      if (kIndexed) {
++        // The final occupied entry is either the last block or a
++        // width sentinel. A full row does not need a sentinel.
++        const JDIMENSION next = blocks[0][cursor][0];
++        if (bx < next) {
++          size_t left = next - bx;
++          do {
++            const int old = eob_run;
++            const int take = static_cast<int>(
++                std::min(left, static_cast<size_t>(0x7fff - eob_run)));
++            eob_run += take;
++            const int n = jpegli::FloorLog2Nonzero<uint32_t>(eob_run);
++            next_eob_token->refbits = static_cast<uint8_t>(eob_refbits);
++            next_eob_token->symbol = static_cast<uint8_t>(n << 4);
++            if (eob_run >= 2) {
++              if (old < 2) ++next_eobrun;
++              next_eobrun[-1] = static_cast<uint16_t>(eob_run - (1 << n));
++            }
++            next_token = next_eob_token + 1;
++            if (eob_run == 0x7fff) {
++              next_eob_token = next_token;
++              eob_run = eob_refbits = 0;
++            }
++            left -= take;
++          } while (left);
++          bx = next;
++          if (bx == comp->width_in_blocks) break;
++        }
++      }
+       if (restart_interval > 0 && restarts_to_go == 0) {
+         sti->restarts[restart_idx++] = next_token - sti->tokens;
+         restarts_to_go = restart_interval;
+         next_eob_token = next_token;
+         eob_run = eob_refbits = 0;
+       }
+-      const coeff_t* block = &blocks[0][bx][0];
++      const coeff_t* block = &blocks[0][kIndexed ? cursor++ : bx][0];
+       int num_eob_refinement_bits = 0;
+       int num_refinement_bits = 0;
+       int num_nzeros = 0;
+       int r = 0;
++#if defined(__wasm_simd128__)
++      // For the default progressive script, positions 3..63 are visited at
++      // Al=1 then Al=0. Classify already emitted and new coefficients in
++      // separate masks to avoid unpredictable branches on significance.
++      if (Ss == 3 && Se == 63 && Al <= 1) {
++        uint64_t active = 0, known = 0;
++        const auto limit = wasm_i8x16_splat((1 << Al) - 1);
++        const auto old_limit = wasm_i8x16_splat((2 << Al) - 1);
++#pragma clang loop unroll(full)
++        for (int k = 0; k < 64; k += 16) {
++          const v128_t a = wasm_i16x8_abs(wasm_v128_load(block + k));
++          const v128_t b = wasm_i16x8_abs(wasm_v128_load(block + k + 8));
++          const v128_t mag = wasm_i8x16_narrow_i16x8(a, b);
++          active |= uint64_t(wasm_i8x16_bitmask(wasm_i8x16_gt(mag, limit))) << k;
++          known |= uint64_t(wasm_i8x16_bitmask(wasm_i8x16_gt(mag, old_limit))) << k;
++        }
++        known &= ~uint64_t{7};
++        uint64_t fresh = (active & ~uint64_t{7}) ^ known;
++        // The refinement bits are always stored in zigzag order, separately
++        // from the Huffman tokens. Each bit belongs to the following token.
++        for (uint64_t x = known; x; x &= x - 1) {
++          const int k = __builtin_ctzll(x);
++          *next_ref_bit++ = (__builtin_abs(int(block[k])) >> Al) & 1;
++        }
++        int first = 3;
++        num_nzeros = __builtin_popcountll(fresh);
++        while (fresh) {
++          const int k = __builtin_ctzll(fresh);
++          fresh &= fresh - 1;
++          const uint64_t before = known & ((uint64_t{1} << k) - 1);
++          known ^= before;
++          int count = __builtin_popcountll(before);
++          int run = k - first - count;
++          // A ZRL token covers exactly sixteen zeroes. Refinements adjacent
++          // to the sixteenth zero belong to the next token.
++          while (run >= 16) {
++            int stop = first + 16;
++            int n = 0;
++            for (uint64_t x = before >> first; x && __builtin_ctzll(x) < 16 + n; x &= x - 1) {
++              ++n;
++              ++stop;
++            }
++            *next_token++ = {0xf0, static_cast<uint8_t>(n)};
++            first = stop;
++            count -= n;
++            run -= 16;
++          }
++          const int symbol = (run << 4) + 1 + (block[k] > 0 ? 2 : 0);
++          *next_token++ = {static_cast<uint8_t>(symbol), static_cast<uint8_t>(count)};
++          first = k + 1;
++          next_eob_token = next_token;
++          eob_run = eob_refbits = 0;
++        }
++        r = 64 - first;
++        num_refinement_bits = __builtin_popcountll(known);
++      } else
++#endif
+       for (int k = Ss; k <= Se; ++k) {
+         int absval = block[k];
+         if (absval == 0) {
+@@ -321,6 +497,26 @@ void TokenizeScan(j_compress_ptr cinfo, size_t scan_index, int ac_ctx_offset,
+                   ScanTokenInfo* sti) {
+   const jpeg_scan_info* scan_info = &cinfo->scan_info[scan_index];
+   if (scan_info->Ss > 0) {
++#if defined(__wasm_simd128__) && defined(JPEGLI_WASM_RGBA_ONLY) && !defined(__EMSCRIPTEN_PTHREADS__)
++    const int c = scan_info->component_index[0];
++    const auto& low = cinfo->master->low_coeffs[c];
++    if (low.packed) {
++      // Dispatch even the low scan here. Its dense AC pair branch always
++      // continues before the indexed iterator. Dense scans never encounter
++      // a null virtual array or have to test for packed rows.
++      const bool pair = scan_info->Ss == 1 && scan_info->Se == 2 &&
++                        scan_info->Ah == 0 && scan_info->Al == 0;
++      JPEGLI_CHECK(low.dc && low.rows == cinfo->comp_info[c].height_in_blocks &&
++                   scan_info->comps_in_scan == 1 && !sti->restart_interval &&
++                   (pair || (scan_info->Ss == 3 && scan_info->Se == 63)));
++      if (scan_info->Ah == 0) {
++        TokenizeACProgressiveScan<true>(cinfo, scan_index, ac_ctx_offset, sti);
++      } else {
++        TokenizeACRefinementScan<true>(cinfo, scan_index, sti);
++      }
++      return;
++    }
++#endif
+     if (scan_info->Ah == 0) {
+       TokenizeACProgressiveScan(cinfo, scan_index, ac_ctx_offset, sti);
+     } else {
+@@ -363,7 +559,55 @@ void TokenizeScan(j_compress_ptr cinfo, size_t scan_index, int ac_ctx_offset,
+ 
+   JBLOCKARRAY blocks[MAX_COMPS_IN_SCAN];
+   size_t block_idx = 0;
+-  for (size_t mcu_y = 0; mcu_y < sti->MCU_rows_in_scan; ++mcu_y) {
++  size_t rows_left = sti->MCU_rows_in_scan;
++#if defined(JPEGLI_WASM_RGBA_ONLY) && defined(__wasm_simd128__)
++  // DC predictors persist across rows when there are no restart markers.
++  // Consume the whole dense plane in raster order before requesting any
++  // virtual arrays. Packed components have no virtual array to request.
++  if (is_progressive && Ah == 0 && Al == 0 && restart_interval == 0 &&
++      (!is_interleaved || (scan_info->comps_in_scan == 3 &&
++                           cinfo->max_h_samp_factor == 1 &&
++                           cinfo->max_v_samp_factor == 1))) {
++    const size_t width = sti->MCUs_per_row;
++    const coeff_t* dc[MAX_COMPS_IN_SCAN] = {};
++    bool ready = true;
++    for (int i = 0; i < scan_info->comps_in_scan; ++i) {
++      const int c = scan_info->component_index[i];
++      const auto& comp = cinfo->comp_info[c];
++      const auto& low = m->low_coeffs[c];
++      if (!low.dc || low.rows != comp.height_in_blocks ||
++          width != comp.width_in_blocks || rows_left > low.rows) {
++        ready = false;
++        break;
++      }
++      dc[i] = low.dc;
++    }
++    if (ready) {
++      Token* cursor = m->next_token;
++      const auto emit = [&](int i, coeff_t value) {
++        *cursor++ = MagnitudeToken(scan_info->component_index[i],
++                                   value - last_dc_coeff[i], 0);
++        last_dc_coeff[i] = value;
++      };
++      const size_t count = width * rows_left;
++      if (is_interleaved) {
++        for (size_t x = 0; x < count; ++x) {
++          emit(0, dc[0][x]);
++          emit(1, dc[1][x]);
++          emit(2, dc[2][x]);
++        }
++      } else {
++        for (size_t x = 0; x < count; ++x) emit(0, dc[0][x]);
++      }
++      block_idx = cursor - m->next_token;
++      m->next_token = cursor;
++      ta->num_tokens = cursor - ta->tokens;
++      rows_left = 0;
++    }
++  }
++  JPEGLI_CHECK(!m->low_coeffs[1].packed || rows_left == 0);
++#endif
++  for (size_t mcu_y = 0; mcu_y < rows_left; ++mcu_y) {
+     for (int i = 0; i < scan_info->comps_in_scan; ++i) {
+       int comp_idx = scan_info->component_index[i];
+       jpeg_component_info* comp = &cinfo->comp_info[comp_idx];
+@@ -375,6 +619,35 @@ void TokenizeScan(j_compress_ptr cinfo, size_t scan_index, int ac_ctx_offset,
+           reinterpret_cast<j_common_ptr>(cinfo), m->coeff_buffers[comp_idx],
+           by0, max_block_rows, FALSE);
+     }
++#if defined(__wasm_simd128__)
++    // Default DC scans contain one block per component and MCU, with no
++    // padding blocks. Keep the predictors and token cursor in locals.
++    if (is_progressive && Ah == 0 && Al == 0 && restart_interval == 0 &&
++        (!is_interleaved || (scan_info->comps_in_scan == 3 &&
++                             cinfo->max_h_samp_factor == 1 &&
++                             cinfo->max_v_samp_factor == 1))) {
++      Token* cursor = m->next_token;
++      const size_t width = sti->MCUs_per_row;
++      const auto emit = [&](int i, coeff_t dc) {
++        *cursor++ = MagnitudeToken(scan_info->component_index[i],
++                                   dc - last_dc_coeff[i], 0);
++        last_dc_coeff[i] = dc;
++      };
++      if (is_interleaved) {
++        for (size_t x = 0; x < width; ++x) {
++          emit(0, blocks[0][0][x][0]);
++          emit(1, blocks[1][0][x][0]);
++          emit(2, blocks[2][0][x][0]);
++        }
++      } else {
++        for (size_t x = 0; x < width; ++x) emit(0, blocks[0][0][x][0]);
++      }
++      block_idx += cursor - m->next_token;
++      m->next_token = cursor;
++      ta->num_tokens = cursor - ta->tokens;
++      continue;
++    }
++#endif
+     if (!cinfo->progressive_mode) {
+       int max_tokens_per_mcu_row = MaxNumTokensPerMCURow(cinfo);
+       if (ta->num_tokens + max_tokens_per_mcu_row > m->num_tokens) {
+@@ -452,7 +725,22 @@ void TokenizeScan(j_compress_ptr cinfo, size_t scan_index, int ac_ctx_offset,
+ 
+ void TokenizeJpeg(j_compress_ptr cinfo) {
+   jpeg_comp_master* m = cinfo->master;
+-  std::vector<int> processed(cinfo->num_scans);
++#if defined(JPEGLI_WASM_RGBA_ONLY) && defined(__wasm_simd128__) && !defined(__EMSCRIPTEN_PTHREADS__)
++  if (m->low_coeffs[1].packed) {
++    for (int c = 0; c < 3; ++c) {
++      const auto& low = m->low_coeffs[c];
++      JPEGLI_CHECK(low.dc && low.rows == cinfo->comp_info[c].height_in_blocks);
++    }
++  }
++#endif
++  // The error handler can longjmp out of tokenization. Keep this frame free
++  // of owning containers, including for scripts longer than the RGB default.
++  uint8_t local_processed[16] = {};
++  uint8_t* processed = local_processed;
++  if (static_cast<size_t>(cinfo->num_scans) > sizeof(local_processed)) {
++    processed = Allocate<uint8_t>(cinfo, cinfo->num_scans, JPOOL_IMAGE);
++    memset(processed, 0, cinfo->num_scans);
++  }
+   size_t max_refinement_tokens = 0;
+   size_t num_refinement_bits = 0;
+   int num_refinement_scans[kMaxComponents][DCTSIZE2] = {};
+@@ -485,8 +773,15 @@ void TokenizeJpeg(j_compress_ptr cinfo) {
+         Allocate<RefToken>(cinfo, max_refinement_tokens, JPOOL_IMAGE);
+   }
+   for (int j = 0; j < max_num_refinement_scans; ++j) {
++#if defined(__wasm_simd128__)
++    // Each refinement byte contains one bit. Pad the last eight-byte load
++    // so the writer can pack a partial group without reading past the buffer.
++    uint8_t* refinement_bits =
++        Allocate<uint8_t>(cinfo, num_refinement_bits + 8, JPOOL_IMAGE);
++#else
+     uint8_t* refinement_bits =
+         Allocate<uint8_t>(cinfo, num_refinement_bits, JPOOL_IMAGE);
++#endif
+     m->next_refinement_bit = refinement_bits;
+     size_t new_refinement_bits = 0;
+     for (int i = 0; i < cinfo->num_scans; ++i) {
+@@ -503,6 +798,9 @@ void TokenizeJpeg(j_compress_ptr cinfo) {
+     }
+     JPEGLI_DASSERT(m->next_refinement_bit <=
+                    refinement_bits + num_refinement_bits);
++#if defined(__wasm_simd128__)
++    memset(m->next_refinement_bit, 0, 8);
++#endif
+     num_refinement_bits += new_refinement_bits;
+   }
+   for (int i = 0; i < cinfo->num_scans; ++i) {

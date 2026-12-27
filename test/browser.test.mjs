@@ -319,3 +319,71 @@ test("encodes inside a real dedicated worker", async () => {
   assert.ok(result.length > 100);
   assert.deepEqual([result.first, result.second], [0xff, 0xd8]);
 });
+
+test("streaming buffers stay private until completion and invalid row order recovers", async () => {
+  const page = await newPage();
+  try {
+    const actual = await page.evaluate(async () => {
+      const { default: factory } = await import("/dist/jpegli.js");
+      const mod = await factory();
+      const ptr = mod._malloc(17 * 11 * 4);
+      mod.HEAPU8.fill(91, ptr, ptr + 17 * 11 * 4);
+      const send = (y, n) => mod._jpegli_wasm_encode_rows(ptr, 17, 11, 1, 0, 1, 1, 1, y, n);
+      const output = () => [!!mod._jpegli_wasm_output_data(), !!mod._jpegli_wasm_output_size()];
+      try {
+        const results = [send(0, 5), output(), send(6, 5), output(),
+          send(0, 5), output(), send(5, 6), output()];
+        mod._jpegli_wasm_release_output();
+        results.push(output());
+        return results;
+      } finally {
+        mod._jpegli_wasm_release_output();
+        mod._free(ptr);
+      }
+    });
+    const empty = [false, false];
+    assert.deepEqual(actual, [0,empty,1,empty,0,empty,0,[true,true],empty]);
+  } finally { await page.close(); }
+});
+
+test("single reads of input properties, shared input snapshot and detached buffer recovery", async () => {
+  const page = await newPage();
+  try {
+    await page.route("**/test/index.html", async route => {
+      const response = await route.fetch();
+      await route.fulfill({response, headers:{ ...response.headers(),
+        "Cross-Origin-Opener-Policy":"same-origin", "Cross-Origin-Embedder-Policy":"require-corp" }});
+    });
+    await page.goto(origin + "/test/index.html");
+    const result = await page.evaluate(async () => {
+      const { encode } = await import("/dist/index.js");
+      const width = 317, height = 225;
+      const data = new Uint8ClampedArray(new SharedArrayBuffer(width * height * 4 + 7), 7);
+      for (let i = 0; i < data.length; ++i) data[i] = (i * 23) & 255;
+      const image = { data, width, height, colorSpace: "srgb" };
+      const reference = { ...image, data: new Uint8Array(data) };
+      const opts = { progressive: true, adaptiveQuantization: true, optimizeCoding: true };
+      function once(o) {
+        const seen = new Set();
+        return new Proxy(o,{get(target,k) {
+          if (seen.has(k)) throw Error("Repeated property: "+k);
+          seen.add(k);
+          return target[k];
+        }});
+      }
+      const pending = encode(once(image), once(opts));
+      data.fill(0);
+      opts.progressive = false;
+      const snapshot = await pending;
+      const good = await encode(reference);
+      const detached = {...reference, data:reference.data.slice()};
+      const promise = encode(detached);
+      structuredClone(detached.data, {transfer:[detached.data.buffer]});
+      const rejected = await promise.then(() => false, e => e instanceof RangeError);
+      const after = await encode(reference);
+      return {rejected, equal:[snapshot, after].every(buf =>
+        buf.length === good.length && buf.every((b,i) => b === good[i]))};
+    });
+    assert.deepEqual(result, {rejected:true, equal:true});
+  } finally { await page.close(); }
+});

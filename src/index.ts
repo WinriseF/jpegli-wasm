@@ -45,11 +45,11 @@ function readCString(heap: Uint8Array, pointer: number): string {
   return new TextDecoder().decode(heap.subarray(pointer, end));
 }
 
-function validateImageData(imageData: ImageDataLike): number {
+function validateImageData(imageData: ImageDataLike) {
   if (imageData == null || typeof imageData !== "object") {
     throw new TypeError("imageData must be an ImageData-compatible object");
   }
-  const { width, height, data } = imageData;
+  const { width, height, data, colorSpace } = imageData;
   if (!Number.isSafeInteger(width) || width <= 0) {
     throw new RangeError("imageData.width must be a positive integer");
   }
@@ -66,10 +66,10 @@ function validateImageData(imageData: ImageDataLike): number {
   if (!Number.isSafeInteger(expectedLength) || expectedLength > 0x7fffffff || data.byteLength !== expectedLength) {
     throw new RangeError("imageData.data must contain exactly width * height * 4 RGBA bytes");
   }
-  if (imageData.colorSpace !== undefined && imageData.colorSpace !== "srgb") {
+  if (colorSpace !== undefined && colorSpace !== "srgb") {
     throw new RangeError("Only sRGB ImageData is supported");
   }
-  return expectedLength;
+  return { width, height, data, inputLength: expectedLength };
 }
 
 /** Encode sRGB RGBA pixels as a JPEG using JPEGli. */
@@ -77,13 +77,19 @@ export async function encode(
   imageData: ImageDataLike,
   options: EncodeOptions = {},
 ): Promise<Uint8Array<ArrayBuffer>> {
-  const inputLength = validateImageData(imageData);
-  const { width, height, data } = imageData;
+  const { width, height, data, inputLength } = validateImageData(imageData);
   if (options === null || typeof options !== "object") {
     throw new TypeError("options must be an object");
   }
+  // Snapshot option getters before awaiting initialization. Use the values
+  // we validated for every row, even if the caller reuses the options object.
+  const flags = {
+    progressive: options.progressive,
+    adaptiveQuantization: options.adaptiveQuantization,
+    optimizeCoding: options.optimizeCoding,
+  };
   for (const name of ["progressive", "adaptiveQuantization", "optimizeCoding"] as const) {
-    if (options[name] !== undefined && typeof options[name] !== "boolean") {
+    if (flags[name] !== undefined && typeof flags[name] !== "boolean") {
       throw new TypeError(`options.${name} must be a boolean`);
     }
   }
@@ -99,25 +105,37 @@ export async function encode(
     );
   }
 
+  // Another worker can mutate shared memory between staged copies. Take
+  // one private snapshot. Callers must synchronize writes during this copy.
+  const pixels = data.buffer instanceof ArrayBuffer
+    ? new Uint8Array(data.buffer, data.byteOffset, inputLength)
+    : new Uint8Array(data);
   const module = await getModule();
   if (data.byteLength !== inputLength) {
     throw new RangeError("Input buffer was detached or resized during initialization");
   }
-  const inputPointer = module._malloc(inputLength);
+  // Stage whole scanlines instead of retaining a second full image in WASM.
+  // All calls below are synchronous. WASM growth may replace HEAPU8, so
+  // read it again before each copy.
+  const stride = width * 4;
+  const rows = Math.min(height, Math.floor(262144 / stride));
+  const sampling = SAMPLING_VALUES[chromaSubsampling];
+  const progressive = (flags.progressive ?? true) ? 1 : 0;
+  const adaptive = (flags.adaptiveQuantization ?? true) ? 1 : 0;
+  const optimize = (flags.optimizeCoding ?? true) ? 1 : 0;
+  const inputPointer = module._malloc(stride * rows);
   if (inputPointer === 0) throw new Error("Unable to allocate WASM input memory");
 
   try {
-    module.HEAPU8.set(data, inputPointer);
-    const status = module._jpegli_wasm_encode(
-      inputPointer,
-      width,
-      height,
-      distance,
-      SAMPLING_VALUES[chromaSubsampling],
-      (options.progressive ?? true) ? 1 : 0,
-      (options.adaptiveQuantization ?? true) ? 1 : 0,
-      (options.optimizeCoding ?? true) ? 1 : 0,
-    );
+    let status = 0;
+    for (let y = 0; y < height; y += rows) {
+      const count = Math.min(rows, height - y);
+      module.HEAPU8.set(pixels.subarray(y * stride, (y + count) * stride), inputPointer);
+      status = module._jpegli_wasm_encode_rows(
+        inputPointer, width, height, distance, sampling, progressive, adaptive, optimize, y, count,
+      );
+      if (status !== 0) break;
+    }
     if (status !== 0) {
       const errorPointer = module._jpegli_wasm_error();
       const message = errorPointer === 0

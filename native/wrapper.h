@@ -17,6 +17,13 @@ int jpegli_wasm_encode(const uint8_t* rgba, uint32_t width, uint32_t height,
                        float distance, int chroma_subsampling, int progressive,
                        int adaptive_quantization, int optimize_coding);
 
+// Internal synchronous streaming API. Pass consecutive whole rows.
+int jpegli_wasm_encode_rows(const uint8_t* rgba, uint32_t width, uint32_t height,
+                            float distance, int chroma_subsampling,
+                            int progressive, int adaptive_quantization,
+                            int optimize_coding, uint32_t first,
+                            uint32_t count);
+
 const uint8_t* jpegli_wasm_output_data(void);
 size_t jpegli_wasm_output_size(void);
 const char* jpegli_wasm_error(void);

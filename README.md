@@ -10,11 +10,48 @@ The package contains the compiled `.wasm`; consumers do not need Docker,
 CMake, or Emscripten. It does not use `cjpegli`, Emscripten FS, MozJPEG,
 canvas encoding, `@jsquash/jpeg`, or a fallback encoder.
 
-## Install
+## Release channels
+
+This is the **Next** branch, currently **0.1.2-opt.9**. Both channels expose the same
+`encode` API and defaults. The project maintains the SIMD optimizations in this
+branch independently of upstream JPEGli.
+
+| Channel | Source | What you get |
+| --- | --- | --- |
+| Stable · `latest` | [main](https://github.com/WinriseF/jpegli-wasm/tree/main) | A browser wrapper around a pinned upstream JPEGli revision |
+| Optimized preview · `next` | [next](https://github.com/WinriseF/jpegli-wasm/tree/next) | The same revision with a separately maintained encoder patch |
+
+**Preview status** · The Git branch can be tested before an npm preview is
+published. Check the registry tags before choosing a channel.
 
 ```sh
+npm view @winrisef/jpegli-wasm dist-tags
 npm install @winrisef/jpegli-wasm
 ```
+
+To opt in once the `next` tag is available, use
+`npm install @winrisef/jpegli-wasm@next`. For repeatable deployments, pin the
+specific published preview with `--save-exact`. To switch back, use
+`npm install @winrisef/jpegli-wasm@latest`.
+
+To try this source snapshot now, clone the branch and build the tarball with
+the development tools listed below. Install that tarball in your consumer app.
+
+```sh
+git clone --branch next --single-branch https://github.com/WinriseF/jpegli-wasm.git
+cd jpegli-wasm
+npm ci
+npm run build
+npm test
+npm run test:exact
+npm pack --ignore-scripts
+```
+
+On two crops of one photograph, single-threaded Chromium encoding was
+**2.83–3.86×** as fast as 0.1.1. Results vary with content, size and sampling.
+The WASM asset grows from 148,197 to 179,536 bytes. See the
+[measurements and exact-output checks](https://github.com/WinriseF/jpegli-wasm/blob/next/RELEASE_CHECK.md)
+and [implementation notes](https://github.com/WinriseF/jpegli-wasm/blob/next/docs/optimization.md).
 
 ## Usage
 
@@ -87,7 +124,7 @@ function encode(
 ```
 
 The input must contain exactly `width * height * 4` interleaved RGBA bytes.
-Only sRGB input is supported in this first release; alpha is ignored by JPEG.
+The encoder accepts sRGB input and discards alpha.
 
 Every option maps to JPEGli's pinned API:
 
@@ -111,6 +148,10 @@ Dimensions must be at most 65500 pixels per side. Memory limits may require much
 smaller images. Alpha is discarded, not composited onto a background.
 Failed WASM downloads can be retried by calling `encode` again.
 
+The optimized adapter reads encoding options once per call. If your pixel array
+is shared between Workers, synchronize writers during the initial snapshot.
+Keep ordinary input buffers intact until the encode Promise settles.
+
 ## Reproducible WASM build
 
 - JPEGli commit: `c7d342c25d3587ac0110c915989ad94f414b6c8d`
@@ -122,7 +163,7 @@ docker build --target artifacts --output type=local,dest=. .
 
 All C/C++ and WebAssembly compilation happens in the pinned Emscripten Docker
 image. The image checks out the exact JPEGli commit and its exact submodule
-revisions. TypeScript compilation is the only native host build step.
+revisions and applies `native/jpegli.patch`. TypeScript compilation is the only native host build step.
 
 ## Development verification
 
@@ -130,6 +171,7 @@ revisions. TypeScript compilation is the only native host build step.
 npm ci
 npm run build
 npm test
+npm run test:exact
 npm run test:package
 npm run test:repro
 npm pack --dry-run
@@ -148,20 +190,15 @@ WASM/JS artifacts by SHA-256. The Docker build uses linux/amd64 on every host.
 Development requires Node.js 22.12+, Docker, and Chrome/Chromium (set `CHROME_PATH`
 if it is not at a standard location). npm consumers do not need these tools.
 
-## Publishing
+## Maintaining the preview
 
-GitHub Actions verifies the package on pushes to `main` and on pull requests.
-Maintainers publish each new version manually from a local checkout.
+The `next` branch uses the published stable package as a development-only
+reference. GitHub Actions verifies pushes and pull requests. Publication is
+manual. Upstream updates land on `main` first. Refresh the patch and repeat
+the comparisons on `next` before publishing another preview.
 
-Run the development checks above for the version you intend to publish.
-After they pass, pack the verified build and publish that tarball using
-an npm account with publish access to `@winrisef/jpegli-wasm`.
-
-```sh
-npm whoami
-tarball=$(npm pack --ignore-scripts --silent)
-npm publish "./$tarball" --access public
-```
+See the [release checklist](https://github.com/WinriseF/jpegli-wasm/blob/next/RELEASE_CHECK.md)
+for the explicit npm tag, reproducibility checks and rollback procedure.
 
 ## Licensing
 

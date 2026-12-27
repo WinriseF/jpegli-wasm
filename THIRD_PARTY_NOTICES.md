@@ -3,7 +3,7 @@
 The distributed WebAssembly binary contains code from these projects:
 
 - **JPEGli**, pinned to commit `c7d342c25d3587ac0110c915989ad94f414b6c8d`,
-  copyright the JPEG XL Project Authors, under its BSD 3-Clause license and
+  with local changes in `native/jpegli.patch`, copyright the JPEG XL Project Authors, under its BSD 3-Clause license and
   additional patent grant. See `licenses/JPEGLI-LICENSE` and
   `licenses/JPEGLI-PATENTS`.
 - **Highway**, at the submodule revision selected by that JPEGli commit,
