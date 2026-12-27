@@ -18,7 +18,7 @@ Next 与稳定版使用相同的 API 和默认参数。
 npm install @winrisef/jpegli-wasm@next
 ```
 
-在 [Chromium 单线程测试](https://github.com/WinriseF/jpegli-wasm/blob/next/RELEASE_CHECK.zh-CN.md)中，Next 编码 1080p 和 4K 图片的速度达到稳定版 0.1.1 的 **2.83～3.86 倍**。10,068 组回归测试中，两个版本生成的 JPEG 逐字节一致。
+在 [Chromium 单线程测试](https://github.com/WinriseF/jpegli-wasm/blob/next/RELEASE_CHECK.zh-CN.md)中，Next 编码 1080p 和 4K 图片的速度达到 0.1.1 的 **2.83～3.86 倍**。10,068 组回归测试中，两个版本生成的 JPEG 逐字节一致。
 
 ## 用法
 
