@@ -1,5 +1,7 @@
 # @winrisef/jpegli-wasm
 
+English · [简体中文](https://github.com/WinriseF/jpegli-wasm/blob/main/README.zh-CN.md)
+
 Encode sRGB `ImageData` as JPEG in browsers and Web Workers with
 [JPEGli](https://github.com/google/jpegli) compiled to WebAssembly.
 
