@@ -6,7 +6,7 @@
 
 ## Next 优化版
 
-在 Chromium 单线程测试中，**Next 编码 1080p 和 4K 图片的速度达到稳定版 0.1.1 的 2.83～3.86 倍**。两个版本使用相同的 API 和默认参数，10,068 组回归测试生成的 JPEG 文件逐字节一致。[查看测速与精度报告](https://github.com/WinriseF/jpegli-wasm/blob/next/RELEASE_CHECK.md)
+在 Chromium 单线程测试中，**Next 编码 1080p 和 4K 图片的速度达到稳定版 0.1.1 的 2.83～3.86 倍**。两个版本使用相同的 API 和默认参数，10,068 组回归测试生成的 JPEG 文件逐字节一致。[查看测速与精度报告](https://github.com/WinriseF/jpegli-wasm/blob/next/RELEASE_CHECK.zh-CN.md)
 
 安装优化版后，已有的 `encode` 调用可以直接沿用。
 
@@ -126,7 +126,7 @@ npm pack --dry-run
 
 ## 版本维护
 
-稳定版在 [main](https://github.com/WinriseF/jpegli-wasm/tree/main) 分支跟进上游，优化版在 [next](https://github.com/WinriseF/jpegli-wasm/tree/next) 分支维护。GitHub Actions 自动验证构建和测试，维护者手动发布各自的 npm 版本。[查看 Next 发布记录](https://github.com/WinriseF/jpegli-wasm/blob/next/RELEASE_CHECK.md)
+稳定版在 [main](https://github.com/WinriseF/jpegli-wasm/tree/main) 分支跟进上游，优化版在 [next](https://github.com/WinriseF/jpegli-wasm/tree/next) 分支维护。GitHub Actions 自动验证构建和测试，维护者手动发布各自的 npm 版本。[查看 Next 发布记录](https://github.com/WinriseF/jpegli-wasm/blob/next/RELEASE_CHECK.zh-CN.md)
 
 ## 许可证
 
