@@ -163,15 +163,11 @@ WASM/JS artifacts by SHA-256. The Docker build uses linux/amd64 on every host.
 Development requires Node.js 22.12+, Docker, and Chrome/Chromium (set `CHROME_PATH`
 to specify a custom executable). The npm package includes the compiled WASM.
 
-## Maintaining the preview
+## Next development
 
-The [Next encoder](https://github.com/WinriseF/jpegli-wasm/blob/next/docs/optimization.md)
-uses the published stable package as its reference in development tests. GitHub Actions verifies pushes and pull requests. Publication is
-manual. Upstream updates land on `main` first. Refresh the patch and repeat
-the comparisons on `next` before publishing another preview.
-
-See the [release checklist](https://github.com/WinriseF/jpegli-wasm/blob/next/RELEASE_CHECK.md)
-for the explicit npm tag, reproducibility checks and rollback procedure.
+The [optimized encoder](https://github.com/WinriseF/jpegli-wasm/blob/next/docs/optimization.md)
+tracks upstream updates from `main`. Run `npm run test:exact` to compare the
+build with the published stable version. See the [benchmark results](https://github.com/WinriseF/jpegli-wasm/blob/next/RELEASE_CHECK.md).
 
 ## Licensing
 
