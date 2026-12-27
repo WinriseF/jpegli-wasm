@@ -1,57 +1,28 @@
 # @winrisef/jpegli-wasm
 
-A small ESM browser package that encodes sRGB `ImageData` with
+Encode sRGB `ImageData` as JPEG in browsers and Web Workers with
 [JPEGli](https://github.com/google/jpegli) compiled to WebAssembly.
 
-> This is an independent, third-party wrapper. It is not an official Google
-> product and is not endorsed or supported by Google.
+## Next · faster encoding
 
-The package contains the compiled `.wasm`; consumers do not need Docker,
-CMake, or Emscripten. It does not use `cjpegli`, Emscripten FS, MozJPEG,
-canvas encoding, `@jsquash/jpeg`, or a fallback encoder.
+**Next encodes 1080p and 4K images 2.83–3.86× as fast as v0.1.1** in our
+[single-threaded Chromium benchmarks](https://github.com/WinriseF/jpegli-wasm/blob/next/RELEASE_CHECK.md#browser-measurements).
+The optimized build uses the same API and defaults. All 10,068 regression
+cases produced byte-identical JPEGs.
 
-## Release channels
-
-This is the **Next** branch, currently **0.1.2-opt.9**. Both channels expose the same
-`encode` API and defaults. The project maintains the SIMD optimizations in this
-branch independently of upstream JPEGli.
-
-| Channel | Source | What you get |
-| --- | --- | --- |
-| Stable · `latest` | [main](https://github.com/WinriseF/jpegli-wasm/tree/main) | A browser wrapper around a pinned upstream JPEGli revision |
-| Optimized preview · `next` | [next](https://github.com/WinriseF/jpegli-wasm/tree/next) | The same revision with a separately maintained encoder patch |
-
-**Preview status** · The Git branch can be tested before an npm preview is
-published. Check the registry tags before choosing a channel.
+Install **Next** to use the optimized encoder.
 
 ```sh
-npm view @winrisef/jpegli-wasm dist-tags
+npm install @winrisef/jpegli-wasm@next
+```
+
+## Stable
+
+The default package follows upstream JPEGli.
+
+```sh
 npm install @winrisef/jpegli-wasm
 ```
-
-To opt in once the `next` tag is available, use
-`npm install @winrisef/jpegli-wasm@next`. For repeatable deployments, pin the
-specific published preview with `--save-exact`. To switch back, use
-`npm install @winrisef/jpegli-wasm@latest`.
-
-To try this source snapshot now, clone the branch and build the tarball with
-the development tools listed below. Install that tarball in your consumer app.
-
-```sh
-git clone --branch next --single-branch https://github.com/WinriseF/jpegli-wasm.git
-cd jpegli-wasm
-npm ci
-npm run build
-npm test
-npm run test:exact
-npm pack --ignore-scripts
-```
-
-On two crops of one photograph, single-threaded Chromium encoding was
-**2.83–3.86×** as fast as 0.1.1. Results vary with content, size and sampling.
-The WASM asset grows from 148,197 to 179,536 bytes. See the
-[measurements and exact-output checks](https://github.com/WinriseF/jpegli-wasm/blob/next/RELEASE_CHECK.md)
-and [implementation notes](https://github.com/WinriseF/jpegli-wasm/blob/next/docs/optimization.md).
 
 ## Usage
 
@@ -69,10 +40,10 @@ const blob = new Blob([output], { type: "image/jpeg" });
 
 `encode` works in browsers and dedicated workers. With Next.js, call it from a
 Client Component or a browser-only dynamic import. Vite can import it normally.
-The first call fetches and instantiates `jpegli.wasm`; later calls reuse that
+The first call loads the bundled `jpegli.wasm` file. Later calls reuse the same
 module instance.
 
-For a worker, create a module worker with your bundler:
+Use a module worker to keep the UI responsive.
 
 ```ts
 // main.ts
@@ -126,7 +97,7 @@ function encode(
 The input must contain exactly `width * height * 4` interleaved RGBA bytes.
 The encoder accepts sRGB input and discards alpha.
 
-Every option maps to JPEGli's pinned API:
+Each option maps to the pinned JPEGli API.
 
 - `distance` calls `jpegli_set_distance`.
 - `chromaSubsampling` sets the JPEG component sampling factors used by JPEGli.
@@ -137,15 +108,15 @@ Every option maps to JPEGli's pinned API:
 JPEGli also optimizes Huffman tables in progressive mode, even when
 `optimizeCoding` is false. To disable that optimization, set both
 `progressive: false` and `optimizeCoding: false`.
-`distance: 0` does not mean lossless JPEG. The wrapper accepts 0..25; this is
-the supported wrapper range, not a claim that upstream enforces these bounds.
+The wrapper accepts distances from 0 to 25. JPEG compression remains lossy at
+`distance: 0`.
 
 The package requires a browser with WebAssembly SIMD and ES2022 support.
 TypeScript consumers need TypeScript 5.7 or newer for typed ArrayBuffer views.
 Encoding itself is synchronous on the calling thread after asynchronous WASM
 initialization. Use a dedicated Worker for large images to keep the UI responsive.
 Dimensions must be at most 65500 pixels per side. Memory limits may require much
-smaller images. Alpha is discarded, not composited onto a background.
+smaller images.
 Failed WASM downloads can be retried by calling `encode` again.
 
 The optimized adapter reads encoding options once per call. If your pixel array
@@ -188,12 +159,12 @@ dependencies in this repository and keeps generated fixtures under `.cache/`.
 `test:repro` compares two independent no-cache Docker builds and the working
 WASM/JS artifacts by SHA-256. The Docker build uses linux/amd64 on every host.
 Development requires Node.js 22.12+, Docker, and Chrome/Chromium (set `CHROME_PATH`
-if it is not at a standard location). npm consumers do not need these tools.
+to specify a custom executable). The npm package includes the compiled WASM.
 
 ## Maintaining the preview
 
-The `next` branch uses the published stable package as a development-only
-reference. GitHub Actions verifies pushes and pull requests. Publication is
+The [Next encoder](https://github.com/WinriseF/jpegli-wasm/blob/next/docs/optimization.md)
+uses the published stable package as its reference in development tests. GitHub Actions verifies pushes and pull requests. Publication is
 manual. Upstream updates land on `main` first. Refresh the patch and repeat
 the comparisons on `next` before publishing another preview.
 

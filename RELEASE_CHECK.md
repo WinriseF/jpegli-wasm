@@ -1,8 +1,11 @@
 # Next preview · 0.1.2-opt.9
 
-**Release status** · Source preview. The stable branch remains [main](https://github.com/WinriseF/jpegli-wasm/tree/main).
-This record documents the measured candidate. Check npm dist-tags separately
-for registry availability.
+[0.1.2-opt.9](https://www.npmjs.com/package/@winrisef/jpegli-wasm/v/0.1.2-opt.9)
+is available on npm under **next**. The stable channel stays on **0.1.1**.
+
+```sh
+npm install @winrisef/jpegli-wasm@next
+```
 
 | Input | Value |
 | --- | --- |
@@ -79,7 +82,17 @@ node scripts/bench-summary.mjs .cache/bench.json
 The second command uses generated tiny, flat and noise samples. See
 [optimization notes](docs/optimization.md) for custom input files.
 
-## Before an npm preview release
+## Published package verification
+
+The [build from source](https://github.com/WinriseF/jpegli-wasm/actions/runs/52061838960)
+reproduced the preview WASM digest. A fresh installation from npm passed all
+seven Chromium tests and 2,318 byte and pixel comparisons against 0.1.1.
+The decoded images matched at all 59,697,219 pixel positions.
+
+- [Source commit](https://github.com/WinriseF/jpegli-wasm/commit/9528790e4bd1548fae4db2278d52202bacf6aaf2)
+- npm tarball integrity `sha512-/SWPrCHZIee4jC3QE5Y1PEPaDHBbpAEw/KrE6jd4zcEoCUD1buG87pT5qko4agJ/Fg3VMLu4O5i6m134BAKhug==`
+
+## Before the next preview release
 
 1. Check out the reviewed `next` commit. Run the [development checks](README.md#development-verification),
    including two clean Docker builds with `npm run test:repro`. Compare the
